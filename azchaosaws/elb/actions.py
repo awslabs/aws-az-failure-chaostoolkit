@@ -7,7 +7,12 @@ from chaoslib.exceptions import FailedActivity
 from chaoslib.types import Configuration
 
 from azchaosaws import client
-from azchaosaws.helpers import read_state, validate_fail_az_path, write_state
+from azchaosaws.helpers import (
+    persist_state_on_error,
+    read_state,
+    validate_fail_az_path,
+    write_state,
+)
 from azchaosaws.log import logger
 from azchaosaws.utils import args_fmt
 
@@ -86,8 +91,12 @@ def fail_az(
 
     elb_client = client("elb", configuration)
     ec2_client = client("ec2", configuration)
-    fail_az_state = {"AvailabilityZone": az, "DryRun": dry_run, "LoadBalancers": []}
     lbs_state = []
+    fail_az_state = {
+        "AvailabilityZone": az,
+        "DryRun": dry_run,
+        "LoadBalancers": lbs_state,
+    }
 
     target_az_lb_names = get_lbs_by_az(elb_client, az)
     logger.info("[ELB] LBs found in target AZ ({})...".format(target_az_lb_names))
@@ -120,79 +129,88 @@ def fail_az(
     logger.info("[ELB] LBs in default VPC ({})".format(default_vpc_lbs))
     logger.info("[ELB] LBs in non-default VPC ({})".format(non_default_vpc_lbs))
 
-    # Detach target AZ subnets of LBs that are not in default VPC
-    if non_default_vpc_lbs:
-        for lb in non_default_vpc_lbs:
-            lb_state = {}
-            original_subnets, remaining_subnets = [], []
-            lb_block = get_lb_subnets_by_az(elb_client, ec2_client, az, lb)
+    with persist_state_on_error(
+        fail_az_state, state_path, "elb", lambda: not dry_run and bool(lbs_state)
+    ):
+        # Detach target AZ subnets of LBs that are not in default VPC
+        if non_default_vpc_lbs:
+            for lb in non_default_vpc_lbs:
+                lb_state = {}
+                original_subnets, remaining_subnets = [], []
+                lb_block = get_lb_subnets_by_az(elb_client, ec2_client, az, lb)
 
-            if lb_block["TargetAZSubnetIds"]:
-                original_subnets = lb_block["OriginalSubnetIds"]
-                logger.info("[ELB] Original subnet(s) {}".format(original_subnets))
+                if lb_block["TargetAZSubnetIds"]:
+                    original_subnets = lb_block["OriginalSubnetIds"]
+                    logger.info("[ELB] Original subnet(s) {}".format(original_subnets))
 
-                target_az_subnets = lb_block["TargetAZSubnetIds"]
-                logger.info("[ELB] Target subnet(s) {}".format(target_az_subnets))
+                    target_az_subnets = lb_block["TargetAZSubnetIds"]
+                    logger.info("[ELB] Target subnet(s) {}".format(target_az_subnets))
+
+                    logger.warning(
+                        "[ELB] Detaching subnets ({}) from LB ({})...".format(
+                            target_az_subnets, lb
+                        )
+                    )
+
+                    if not dry_run:
+                        remaining_subnets = (
+                            elb_client.detach_load_balancer_from_subnets(
+                                LoadBalancerName=lb, Subnets=target_az_subnets
+                            )["Subnets"]
+                        )
+                    else:
+                        remaining_subnets = list(
+                            set(original_subnets).difference(set(target_az_subnets))
+                        )
+
+                    # Add to state
+                    lb_state["LoadBalancerName"] = lb_block["LoadBalancerName"]
+                    lb_state["Before"] = {"SubnetIds": original_subnets}
+                    lb_state["After"] = {"SubnetIds": remaining_subnets}
+
+                    # Add to state
+                    lbs_state.append(lb_state)
+                else:
+                    logger.warning(
+                        "[ELB] Skipping classic ELB | LoadBalancerName: ({}) | as subnets are not in targeted AZ for failure".format(
+                            lb_block["LoadBalancerName"]
+                        )
+                    )
+
+        # Disable target AZ of LBs that are in default VPC
+        if default_vpc_lbs:
+            lbs = elb_client.describe_load_balancers(LoadBalancerNames=default_vpc_lbs)[
+                "LoadBalancerDescriptions"
+            ]
+            for lb in lbs:
+                lb_state = {}
+                original_azs, remaining_azs = lb["AvailabilityZones"], []
 
                 logger.warning(
-                    "[ELB] Detaching subnets ({}) from LB ({})...".format(
-                        target_az_subnets, lb
+                    "[ELB] Disabling AZ ({}) for ({})...".format(
+                        az, lb["LoadBalancerName"]
                     )
                 )
 
                 if not dry_run:
-                    remaining_subnets = elb_client.detach_load_balancer_from_subnets(
-                        LoadBalancerName=lb, Subnets=target_az_subnets
-                    )["Subnets"]
+                    remaining_azs = (
+                        elb_client.disable_availability_zones_for_load_balancer(
+                            LoadBalancerName=lb["LoadBalancerName"],
+                            AvailabilityZones=[az],
+                        )["AvailabilityZones"]
+                    )
                 else:
-                    remaining_subnets = list(
-                        set(original_subnets).difference(set(target_az_subnets))
+                    remaining_azs = list(
+                        set(lb["AvailabilityZones"]).difference(set([az]))
                     )
 
                 # Add to state
-                lb_state["LoadBalancerName"] = lb_block["LoadBalancerName"]
-                lb_state["Before"] = {"SubnetIds": original_subnets}
-                lb_state["After"] = {"SubnetIds": remaining_subnets}
+                lb_state["LoadBalancerName"] = lb["LoadBalancerName"]
+                lb_state["Before"] = {"AvailabilityZones": original_azs}
+                lb_state["After"] = {"AvailabilityZones": remaining_azs}
 
                 # Add to state
                 lbs_state.append(lb_state)
-            else:
-                logger.warning(
-                    "[ELB] Skipping classic ELB | LoadBalancerName: ({}) | as subnets are not in targeted AZ for failure".format(
-                        lb_block["LoadBalancerName"]
-                    )
-                )
-
-    # Disable target AZ of LBs that are in default VPC
-    if default_vpc_lbs:
-        lbs = elb_client.describe_load_balancers(LoadBalancerNames=default_vpc_lbs)[
-            "LoadBalancerDescriptions"
-        ]
-        for lb in lbs:
-            lb_state = {}
-            original_azs, remaining_azs = lb["AvailabilityZones"], []
-
-            logger.warning(
-                "[ELB] Disabling AZ ({}) for ({})...".format(az, lb["LoadBalancerName"])
-            )
-
-            if not dry_run:
-                remaining_azs = elb_client.disable_availability_zones_for_load_balancer(
-                    LoadBalancerName=lb["LoadBalancerName"], AvailabilityZones=[az]
-                )["AvailabilityZones"]
-            else:
-                remaining_azs = list(set(lb["AvailabilityZones"]).difference(set([az])))
-
-            # Add to state
-            lb_state["LoadBalancerName"] = lb["LoadBalancerName"]
-            lb_state["Before"] = {"AvailabilityZones": original_azs}
-            lb_state["After"] = {"AvailabilityZones": remaining_azs}
-
-            # Add to state
-            lbs_state.append(lb_state)
-
-    # Add to state
-    fail_az_state["LoadBalancers"] = lbs_state
 
     write_state(fail_az_state, state_path)
 

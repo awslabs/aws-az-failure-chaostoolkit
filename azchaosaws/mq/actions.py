@@ -172,29 +172,32 @@ def get_brokers_by_tags_and_az(
     for p in paginator.paginate():
         brokers.extend(p["BrokerSummaries"])
 
-    filtered_brokers = []
+    # DescribeBroker returns both tags and subnets, so one call per broker is enough
+    tagged_brokers = []
     for b in brokers:
-        response = mq_client.list_tags(ResourceArn=b["BrokerArn"])
+        broker = mq_client.describe_broker(BrokerId=b["BrokerId"])
+        broker_tags = broker.get("Tags") or {}
+        if broker_tags and all(
+            broker_tags.get(k, None) == v for t in tags for k, v in t.items()
+        ):
+            tagged_brokers.append((b, broker.get("SubnetIds") or []))
 
-        if response["Tags"]:
-            if all(
-                response["Tags"].get(k, None) == v for t in tags for k, v in t.items()
-            ):
-                broker_subnet_ids = mq_client.describe_broker(BrokerId=b["BrokerId"])[
-                    "SubnetIds"
-                ]
+    # One subnet lookup for all tagged brokers instead of one per broker
+    all_subnet_ids = sorted({s for _, subnet_ids in tagged_brokers for s in subnet_ids})
+    az_subnet_ids = set()
+    if all_subnet_ids:
+        subnet_paginator = ec2_client.get_paginator("describe_subnets")
+        for p in subnet_paginator.paginate(
+            Filters=[{"Name": "availability-zone", "Values": [az]}],
+            SubnetIds=all_subnet_ids,
+        ):
+            az_subnet_ids.update(subnet["SubnetId"] for subnet in p["Subnets"])
 
-                az_subnets = ec2_client.describe_subnets(
-                    Filters=[
-                        {"Name": "availability-zone", "Values": [az]},
-                    ],
-                    SubnetIds=broker_subnet_ids,
-                )["Subnets"]
-
-                if not az_subnets:
-                    continue
-
-                filtered_brokers.append(b)
+    filtered_brokers = [
+        b
+        for b, subnet_ids in tagged_brokers
+        if any(s in az_subnet_ids for s in subnet_ids)
+    ]
 
     if not filtered_brokers:
         raise FailedActivity(

@@ -2,7 +2,7 @@
 import os
 import time
 from copy import deepcopy
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import boto3
 from botocore.exceptions import ClientError
@@ -10,7 +10,12 @@ from chaoslib.exceptions import FailedActivity
 from chaoslib.types import Configuration
 
 from azchaosaws import client
-from azchaosaws.helpers import read_state, validate_fail_az_path, write_state
+from azchaosaws.helpers import (
+    persist_state_on_error,
+    read_state,
+    validate_fail_az_path,
+    write_state,
+)
 from azchaosaws.log import logger
 from azchaosaws.utils import args_fmt
 
@@ -140,8 +145,13 @@ def fail_az(
         filters.append(default_tag_filter)
 
     ec2_client = client("ec2", configuration)
-    fail_az_state = {"Subnets": [], "Instances": []}
     subnets_state, instances_state = [], []
+    fail_az_state = {
+        "AvailabilityZone": az,
+        "DryRun": dry_run,
+        "Subnets": subnets_state,
+        "Instances": instances_state,
+    }
 
     if failure_type == "network":
         subnets = describe_subnets(ec2_client, filters)
@@ -162,12 +172,19 @@ def fail_az(
         vpc_ids = list(set([subnet["VpcId"] for subnet in subnets]))
 
         # Create and associate blackhole nacls for every subnet in the vpcs
-        network_failure_response = network_failure(
-            client=ec2_client, vpc_ids=vpc_ids, subnet_ids=subnet_ids, dry_run=dry_run
-        )
-
-        # Add to state
-        subnets_state = network_failure_response
+        with persist_state_on_error(
+            fail_az_state,
+            state_path,
+            "ec2",
+            lambda: not dry_run and bool(subnets_state),
+        ):
+            network_failure(
+                client=ec2_client,
+                vpc_ids=vpc_ids,
+                subnet_ids=subnet_ids,
+                dry_run=dry_run,
+                results=subnets_state,
+            )
 
     elif failure_type == "instance":
         # If instance-state-name not exists in provided filter, add it for only pending | running instances (except stopping, stopped, terminated and shutting-down)
@@ -185,18 +202,20 @@ def fail_az(
         # Stop normal/spot intances
         # If Force is to be set to True, it forces the instances to stop. The instances do not have an opportunity to flush file system caches or file system metadata.
         # If you use this option, you must perform file system check and repair procedures. This option is not recommended for Windows instances.
-        instance_failure_response = instance_failure(
-            client=ec2_client, az=az, dry_run=dry_run, filters=filters, force=True
-        )
-
-        # Add to state
-        instances_state = instance_failure_response
-
-    # Add to state
-    fail_az_state["AvailabilityZone"] = az
-    fail_az_state["DryRun"] = dry_run
-    fail_az_state["Subnets"] = subnets_state
-    fail_az_state["Instances"] = instances_state
+        with persist_state_on_error(
+            fail_az_state,
+            state_path,
+            "ec2",
+            lambda: not dry_run and bool(instances_state),
+        ):
+            instance_failure(
+                client=ec2_client,
+                az=az,
+                dry_run=dry_run,
+                filters=filters,
+                force=True,
+                results=instances_state,
+            )
 
     write_state(fail_az_state, state_path)
 
@@ -250,31 +269,7 @@ def recover_az(
                 [s["SubnetId"] for s in target_subnets]
             )
         )
-        for subnet in target_subnets:
-            logger.warning(
-                "[EC2] ({}) Network ACL will be rolled back to ({})".format(
-                    subnet["SubnetId"], subnet["Before"]["NetworkAclId"]
-                )
-            )
-
-            # Replace network ACL association with original network ACL
-            replace_network_acl_association(
-                ec2_client,
-                subnet["Before"]["NetworkAclId"],
-                subnet["After"]["NetworkAclAssociationId"],
-            )
-
-        # Delete blackhole ACLs
-        blackhole_acl_ids = list(
-            set([s["After"]["NetworkAclId"] for s in target_subnets])
-        )
-        logger.warning(
-            "[EC2] ({}) Network ACLs will be deleted ({})".format(
-                subnet["SubnetId"], blackhole_acl_ids
-            )
-        )
-        for blackhole_acl_id in blackhole_acl_ids:
-            delete_network_acl(ec2_client, blackhole_acl_id)
+        restore_network_acls(ec2_client, target_subnets)
     else:
         logger.info("[EC2] No subnets to rollback...")
 
@@ -282,20 +277,12 @@ def recover_az(
     if target_instances:
         target_instances_ids = [instance["InstanceId"] for instance in target_instances]
 
-        # Check if instances are stopped. Otherwise, if they are in stopping state -> fail activity. If terminated/shutting-down/pending/running, ignore them.
-        stopped_instances_ids = target_instances_ids[:]
-        stopping_instances_ids, ignore_instances_ids = [], []
-        for tid in target_instances_ids:
-            if not instance_state(
-                client=ec2_client, state="stopped", instance_ids=[tid]
-            ):
-                stopped_instances_ids.remove(tid)
-                if instance_state(
-                    client=ec2_client, state="stopping", instance_ids=[tid]
-                ):
-                    stopping_instances_ids.append(tid)
-                else:
-                    ignore_instances_ids.append(tid)
+        # Only stopped instances are started. Fail if any are still stopping. Ignore terminated/shutting-down/pending/running.
+        (
+            stopped_instances_ids,
+            stopping_instances_ids,
+            ignore_instances_ids,
+        ) = partition_instances_for_start(ec2_client, target_instances_ids)
 
         if stopping_instances_ids:
             raise FailedActivity(
@@ -348,7 +335,11 @@ def stop_instances(
     dry_run: bool = False,
     filters: List[Dict[str, Any]] = None,
     force: bool = False,
+    responses: List[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
+    """Stops instances. When not a dry run, each API response is appended to `responses`
+    as soon as it is received, so callers can see what was changed even if a later call fails.
+    """
     if not az and not instance_ids and not filters:
         raise FailedActivity(
             "To stop EC2 instances, you must specify either the instance ids,"
@@ -390,7 +381,10 @@ def stop_instances(
 
     return (
         stop_instances_any_lifecycle(
-            client=client, instance_lifecycles=instance_lifecycles, force=force
+            client=client,
+            instance_lifecycles=instance_lifecycles,
+            force=force,
+            results=responses,
         )
         if not dry_run
         else instance_lifecycles
@@ -481,9 +475,12 @@ def group_instances_by_lifecycle(
 
 
 def stop_instances_any_lifecycle(
-    client: boto3.client, instance_lifecycles: dict = None, force: bool = False
+    client: boto3.client,
+    instance_lifecycles: dict = None,
+    force: bool = False,
+    results: List[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
-    results = []
+    results = [] if results is None else results
     if "normal" in instance_lifecycles:
         logger.warning(
             "[EC2] Stopping normal instances: {}".format(instance_lifecycles["normal"])
@@ -719,8 +716,10 @@ def network_failure(
     vpc_ids: List[str],
     subnet_ids: List[str],
     dry_run: bool = False,
+    results: List[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
-    """This function simulates network failure by creating blackhole ACLs and associating them for every subnet
+    """This function simulates network failure by creating blackhole ACLs and associating them for every subnet.
+    Each subnet's state block is appended to `results` (if given) as soon as its ACL is replaced.
 
 
     Return Structure:
@@ -740,7 +739,7 @@ def network_failure(
             ....
         ]
     """
-    results = []
+    results = [] if results is None else results
 
     for vpc_id in vpc_ids:
         logger.info("[EC2] Initiating network failure for VPC ({})...".format(vpc_id))
@@ -864,8 +863,11 @@ def instance_failure(
     dry_run: bool = False,
     filters: List[Dict[str, Any]] = None,
     force: bool = False,
+    results: List[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
-    """This function simulates instance failure by stopping normal/spot instances
+    """This function simulates instance failure by stopping normal/spot instances.
+    Instance state blocks are appended to `results` (if given). If a stop/terminate call fails part way,
+    the instances already changed are still added to `results` before the error is raised.
 
     Return Structure:
     [
@@ -881,34 +883,161 @@ def instance_failure(
         ....
     ]
     """
-    results = []
-    non_dry_run_keys = {"StoppingInstances", "TerminatingInstances"}
-    dry_run_keys = {"normal", "spot"}
+    results = [] if results is None else results
+    non_dry_run_keys = ("StoppingInstances", "TerminatingInstances")
+    dry_run_keys = ("normal", "spot")
 
-    stop_instances_response = stop_instances(
-        client=client, az=az, dry_run=dry_run, filters=filters, force=force
-    )
-
-    for instance_response in stop_instances_response:
-        instance_state = {}
-        if isinstance(instance_response, str):
-            if instance_response in dry_run_keys:
-                for id in stop_instances_response[instance_response]:
-                    instance_state = {
-                        "InstanceId": id,
-                        "Before": {"State": str()},
-                        "After": {"State": str()},
-                    }
-                    results.append(instance_state)
-        elif isinstance(instance_response, dict):
-            for k in instance_response.keys():
-                if k in non_dry_run_keys:
-                    for instance in instance_response[k]:
-                        instance_state = {
+    responses = []
+    try:
+        stop_instances_response = stop_instances(
+            client=client,
+            az=az,
+            dry_run=dry_run,
+            filters=filters,
+            force=force,
+            responses=responses,
+        )
+    finally:
+        # Record every instance that was actually stopped/terminated, even on failure
+        for response in responses:
+            for k in non_dry_run_keys:
+                for instance in response.get(k, []):
+                    results.append(
+                        {
                             "InstanceId": instance["InstanceId"],
                             "Before": {"State": instance["PreviousState"]["Name"]},
                             "After": {"State": instance["CurrentState"]["Name"]},
                         }
-                        results.append(instance_state)
+                    )
+
+    if dry_run:
+        # stop_instances returns {lifecycle: [instance ids]} for dry runs
+        for lifecycle in dry_run_keys:
+            for instance_id in stop_instances_response.get(lifecycle, []):
+                results.append(
+                    {
+                        "InstanceId": instance_id,
+                        "Before": {"State": str()},
+                        "After": {"State": str()},
+                    }
+                )
 
     return results
+
+
+def partition_instances_for_start(
+    client: boto3.client, instance_ids: List[str]
+) -> Tuple[List[str], List[str], List[str]]:
+    """Splits instance ids into (stopped, stopping, other) using a single paginated describe call."""
+
+    states = {
+        i["InstanceId"]: i["State"]["Name"]
+        for i in describe_instances(client, InstanceIds=instance_ids)
+    }
+
+    stopped, stopping, other = [], [], []
+    for instance_id in instance_ids:
+        state = states.get(instance_id)
+        if state == "stopped":
+            stopped.append(instance_id)
+        elif state == "stopping":
+            stopping.append(instance_id)
+        else:
+            other.append(instance_id)
+    return stopped, stopping, other
+
+
+def get_current_network_acl_associations(
+    client: boto3.client, subnet_ids: List[str]
+) -> Dict[str, Dict[str, str]]:
+    """Returns {subnet_id: {"NetworkAclId": str, "NetworkAclAssociationId": str}} for the given subnets."""
+
+    wanted = set(subnet_ids)
+    results = {}
+    paginator = client.get_paginator("describe_network_acls")
+    for i in range(0, len(subnet_ids), 100):
+        chunk = subnet_ids[i : i + 100]
+        for p in paginator.paginate(
+            Filters=[{"Name": "association.subnet-id", "Values": chunk}]
+        ):
+            for acl in p["NetworkAcls"]:
+                for association in acl["Associations"]:
+                    if association["SubnetId"] in wanted:
+                        results[association["SubnetId"]] = {
+                            "NetworkAclId": association["NetworkAclId"],
+                            "NetworkAclAssociationId": association[
+                                "NetworkAclAssociationId"
+                            ],
+                        }
+    return results
+
+
+def restore_network_acls(
+    client: boto3.client, subnets_state: List[Dict[str, Any]]
+) -> None:
+    """Re-associates subnets with their original network ACLs and deletes the blackhole ACLs.
+
+    Uses the subnets' current associations rather than the association ids stored in the state file,
+    so a rollback that failed part way can be safely re-run.
+    """
+
+    current = get_current_network_acl_associations(
+        client, [s["SubnetId"] for s in subnets_state]
+    )
+
+    for subnet in subnets_state:
+        subnet_id = subnet["SubnetId"]
+        original_acl_id = subnet["Before"]["NetworkAclId"]
+        blackhole_acl_id = subnet["After"]["NetworkAclId"]
+        association = current.get(subnet_id)
+
+        if association is None:
+            logger.warning(
+                "[EC2] ({}) Subnet or its network ACL association not found, skipping...".format(
+                    subnet_id
+                )
+            )
+            continue
+
+        if association["NetworkAclId"] == original_acl_id:
+            logger.info(
+                "[EC2] ({}) Network ACL already rolled back to ({})".format(
+                    subnet_id, original_acl_id
+                )
+            )
+            continue
+
+        if association["NetworkAclId"] != blackhole_acl_id:
+            logger.warning(
+                "[EC2] ({}) Subnet is associated with network ACL ({}), which is neither the original ({}) nor the blackhole ({}) ACL. "
+                "Leaving it unchanged...".format(
+                    subnet_id,
+                    association["NetworkAclId"],
+                    original_acl_id,
+                    blackhole_acl_id,
+                )
+            )
+            continue
+
+        logger.warning(
+            "[EC2] ({}) Network ACL will be rolled back to ({})".format(
+                subnet_id, original_acl_id
+            )
+        )
+        replace_network_acl_association(
+            client, original_acl_id, association["NetworkAclAssociationId"]
+        )
+
+    # Delete blackhole ACLs
+    blackhole_acl_ids = sorted(set(s["After"]["NetworkAclId"] for s in subnets_state))
+    logger.warning("[EC2] Network ACLs will be deleted ({})".format(blackhole_acl_ids))
+    for blackhole_acl_id in blackhole_acl_ids:
+        try:
+            delete_network_acl(client, blackhole_acl_id)
+        except ClientError as e:
+            if e.response["Error"]["Code"] == "InvalidNetworkAclID.NotFound":
+                logger.info(
+                    "[EC2] Network ACL ({}) already deleted".format(blackhole_acl_id)
+                )
+            else:
+                raise

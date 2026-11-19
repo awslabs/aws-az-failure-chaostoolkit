@@ -17,15 +17,18 @@ from azchaosaws.asg.actions import (
     resume_processes,
 )
 from azchaosaws.ec2.actions import (
-    delete_network_acl,
     instance_failure,
-    instance_state,
     network_failure,
-    replace_network_acl_association,
+    partition_instances_for_start,
+    restore_network_acls,
     start_instances,
-    validate_fail_az_path,
 )
-from azchaosaws.helpers import read_state, write_state
+from azchaosaws.helpers import (
+    persist_state_on_error,
+    read_state,
+    validate_fail_az_path,
+    write_state,
+)
 from azchaosaws.log import logger
 from azchaosaws.utils import args_fmt
 
@@ -151,153 +154,160 @@ def fail_az(
     asg_client = client("autoscaling", configuration)
     ec2_client = client("ec2", configuration)
 
-    fail_az_state = []
-    fail_az_state = {"Clusters": []}
     clusters_state = []
+    fail_az_state = {
+        "AvailabilityZone": az,
+        "DryRun": dry_run,
+        "Clusters": clusters_state,
+    }
 
-    tagged_clusters = set()
-    tagged_clusters_response = get_clusters_by_tags(tags, eks_client)
-    for c in tagged_clusters_response:
-        tagged_clusters.add(c["name"])
-    tagged_clusters = list(tagged_clusters)
+    tagged_clusters = sorted(
+        {c["name"] for c in get_clusters_by_tags(tags, eks_client)}
+    )
     logger.debug("[EKS] Tagged cluster(s) ({})".format(str(tagged_clusters)))
 
-    # For every cluster, get nodegroups that have target az
+    # Find the nodegroup ASGs in the target AZ for every tagged cluster before changing anything
+    targets = []
     for c in tagged_clusters:
         target_nodegroups_asgs = get_asgs_of_nodegroups_by_az(
             az=az, cluster_name=c, eks_client=eks_client, asg_client=asg_client
         )
 
         if not target_nodegroups_asgs:
-            raise FailedActivity(
-                "No ASG(s) for target cluster nodegroups found in AZ ({}).".format(az)
+            logger.warning(
+                "[EKS] Skipping cluster ({}) as no managed nodegroup ASG(s) were found in AZ ({}).".format(
+                    c, az
+                )
             )
+            continue
 
-        # Initialize states
-        cluster_state = {"ClusterName": str(), "NodeGroups": []}
-        nodegroups_state = []
+        targets.append((c, target_nodegroups_asgs))
 
-        # For every nodegroup in cluster, get asgs
-        for ng in target_nodegroups_asgs["NodeGroups"]:
-            asgs_state, subnets_state, instances_state = [], [], []
-            asgs = ng["AutoScalingGroups"]
+    if not targets:
+        raise FailedActivity(
+            "No ASG(s) for tagged cluster nodegroups found in AZ ({}).".format(az)
+        )
 
-            for asg in asgs:
-                results = {}
+    def has_changes() -> bool:
+        return not dry_run and any(
+            ng["AutoScalingGroups"] or ng["Subnets"] or ng["Instances"]
+            for cluster in clusters_state
+            for ng in cluster["NodeGroups"]
+        )
 
-                if asg_in_single_az(client=asg_client, asg=asg):
-                    # If ASG is for single AZ
-                    # UPDATE ASG CAPACITY TO 0
-                    results = modify_capacity(
-                        client=asg_client, asg=asg, dry_run=dry_run
+    with persist_state_on_error(fail_az_state, state_path, "eks", has_changes):
+        for c, target_nodegroups_asgs in targets:
+            nodegroups_state = []
+            clusters_state.append({"ClusterName": c, "NodeGroups": nodegroups_state})
+
+            # For every nodegroup in cluster, get asgs
+            for ng in target_nodegroups_asgs["NodeGroups"]:
+                asgs_state, subnets_state, instances_state = [], [], []
+                # Register the nodegroup state up front so partial changes are persisted on failure
+                nodegroups_state.append(
+                    {
+                        "NodeGroupName": ng["NodeGroupName"],
+                        "AutoScalingGroups": asgs_state,
+                        "Subnets": subnets_state,
+                        "Instances": instances_state,
+                    }
+                )
+                asgs = ng["AutoScalingGroups"]
+
+                for asg in asgs:
+                    results = {}
+
+                    if asg_in_single_az(client=asg_client, asg=asg):
+                        # If ASG is for single AZ
+                        # UPDATE ASG CAPACITY TO 0
+                        results = modify_capacity(
+                            client=asg_client, asg=asg, dry_run=dry_run
+                        )
+                    else:
+                        # If ASG is across multiple AZs
+                        # CHANGE SUBNETS TO NON TARGET AZ OF ASG FOR EVERY ASG
+                        results = remove_az_subnets(
+                            asg_client=asg_client,
+                            ec2_client=ec2_client,
+                            az=az,
+                            asg=asg,
+                            dry_run=dry_run,
+                        )
+
+                    # Add to state
+                    asgs_state.append(results)
+
+                if failure_type == "network":
+                    # Get list of subnets of nodegroup
+                    ng_subnets = eks_client.describe_nodegroup(
+                        clusterName=c, nodegroupName=ng["NodeGroupName"]
+                    )["nodegroup"]["subnets"]
+
+                    # Filter subnets that are from target az to blackhole
+                    az_subnets_response = describe_subnets(
+                        client=ec2_client,
+                        subnet_ids=ng_subnets,
+                        filters=[
+                            {
+                                "Name": "availability-zone",
+                                "Values": [
+                                    az,
+                                ],
+                            }
+                        ],
                     )
-                else:
-                    # If ASG is across multiple AZs
-                    # CHANGE SUBNETS TO NON TARGET AZ OF ASG FOR EVERY ASG
-                    results = remove_az_subnets(
-                        asg_client=asg_client,
-                        ec2_client=ec2_client,
-                        az=az,
-                        asg=asg,
+                    subnet_ids = [s["SubnetId"] for s in az_subnets_response]
+                    vpc_ids = list(
+                        set([subnet["VpcId"] for subnet in az_subnets_response])
+                    )
+
+                    logger.warning(
+                        "[EKS] Subnets to be blackholed ({})".format(subnet_ids)
+                    )
+
+                    # CREATE AND ASSOCIATE BLACKHOLE ACLS FOR SUBNETS IN EVERY VPC
+                    network_failure(
+                        client=ec2_client,
+                        vpc_ids=vpc_ids,
+                        subnet_ids=subnet_ids,
                         dry_run=dry_run,
+                        results=subnets_state,
                     )
 
-                # Add to state
-                asgs_state.append(results)
+                elif failure_type == "instance":
+                    # Get list of instance IDs attached to ASGs.
+                    instance_ids = []
+                    asg_response = get_asg_by_names(client=asg_client, asg_names=asgs)
+                    for asg in asg_response["AutoScalingGroups"]:
+                        instance_ids.extend(
+                            [instance["InstanceId"] for instance in asg["Instances"]]
+                        )
 
-            if failure_type == "network":
-                # Get list of subnets of nodegroup
-                ng_subnets = eks_client.describe_nodegroup(
-                    clusterName=c, nodegroupName=ng["NodeGroupName"]
-                )["nodegroup"]["subnets"]
-
-                # Filter subnets that are from target az to blackhole
-                az_subnets_response = describe_subnets(
-                    client=ec2_client,
-                    subnet_ids=ng_subnets,
-                    filters=[
-                        {
-                            "Name": "availability-zone",
-                            "Values": [
-                                az,
-                            ],
-                        }
-                    ],
-                )
-                subnet_ids = [s["SubnetId"] for s in az_subnets_response]
-                vpc_ids = list(set([subnet["VpcId"] for subnet in az_subnets_response]))
-
-                logger.warning("[EKS] Subnets to be blackholed ({})".format(subnet_ids))
-
-                # CREATE AND ASSOCIATE BLACKHOLE ACLS FOR SUBNETS IN EVERY VPC
-                network_failure_response = network_failure(
-                    client=ec2_client,
-                    vpc_ids=vpc_ids,
-                    subnet_ids=subnet_ids,
-                    dry_run=dry_run,
-                )
-
-                # Add to state
-                subnets_state = network_failure_response
-
-            elif failure_type == "instance":
-                # Get list of instance IDs attached to ASGs.
-                instance_ids = []
-                asg_response = get_asg_by_names(client=asg_client, asg_names=asgs)
-                for asg in asg_response["AutoScalingGroups"]:
-                    instance_ids.extend(
-                        [instance["InstanceId"] for instance in asg["Instances"]]
+                    # Filter by instance state by adding instance-state-name in filter, for only pending | running instances (except stopping, stopped, terminated and
+                    # shutting-down)
+                    instance_state_names = ["pending", "running"]
+                    filters = []
+                    filters.append(
+                        {"Name": "instance-state-name", "Values": instance_state_names}
                     )
 
-                # Filter by instance state by adding instance-state-name in filter, for only pending | running instances (except stopping, stopped, terminated and
-                # shutting-down)
-                instance_state_names = ["pending", "running"]
-                filters = []
-                filters.append(
-                    {"Name": "instance-state-name", "Values": instance_state_names}
-                )
+                    # Add instance ids to filter
+                    filters.append({"Name": "instance-id", "Values": instance_ids})
 
-                # Add instance ids to filter
-                filters.append({"Name": "instance-id", "Values": instance_ids})
+                    # Add AZ to filter
+                    filters.append({"Name": "availability-zone", "Values": [az]})
 
-                # Add AZ to filter
-                filters.append({"Name": "availability-zone", "Values": [az]})
-
-                # STOP NORMAL/SPOT INSTANCES
-                # Forces the instances to stop. The instances do not have an opportunity to flush file system caches or file system metadata. If you use this option,
-                # you must perform file system check and repair procedures. This option is not recommended for Windows instances.
-                instance_failure_response = instance_failure(
-                    client=ec2_client,
-                    az=az,
-                    dry_run=dry_run,
-                    filters=filters,
-                    force=True,
-                )
-
-                # Add to state
-                instances_state = instance_failure_response
-
-            # Add to state
-            nodegroups_state.append(
-                {
-                    "NodeGroupName": ng["NodeGroupName"],
-                    "AutoScalingGroups": asgs_state,
-                    "Subnets": subnets_state,
-                    "Instances": instances_state,
-                }
-            )
-
-        # Add to state
-        cluster_state["ClusterName"] = c
-        cluster_state["NodeGroups"] = nodegroups_state
-
-        # Add to state
-        clusters_state.append(cluster_state)
-
-    # Add to state
-    fail_az_state["AvailabilityZone"] = az
-    fail_az_state["DryRun"] = dry_run
-    fail_az_state["Clusters"] = clusters_state
+                    # STOP NORMAL/SPOT INSTANCES
+                    # Forces the instances to stop. The instances do not have an opportunity to flush file system caches or file system metadata. If you use this option,
+                    # you must perform file system check and repair procedures. This option is not recommended for Windows instances.
+                    instance_failure(
+                        client=ec2_client,
+                        az=az,
+                        dry_run=dry_run,
+                        filters=filters,
+                        force=True,
+                        results=instances_state,
+                    )
 
     write_state(fail_az_state, state_path)
 
@@ -419,31 +429,7 @@ def recover_az(
                         ng["NodeGroupName"], [s["SubnetId"] for s in target_subnets]
                     )
                 )
-                for subnet in target_subnets:
-                    logger.warning(
-                        "[EKS] ({}) Network ACL will be rolled back to ({})".format(
-                            subnet["SubnetId"], subnet["Before"]["NetworkAclId"]
-                        )
-                    )
-
-                    # Replace network ACL association with original network ACL
-                    replace_network_acl_association(
-                        ec2_client,
-                        subnet["Before"]["NetworkAclId"],
-                        subnet["After"]["NetworkAclAssociationId"],
-                    )
-
-                # Delete blackhole ACLs
-                blackhole_acl_ids = list(
-                    set([s["After"]["NetworkAclId"] for s in target_subnets])
-                )
-                logger.warning(
-                    "[EKS] ({}) Network ACLs will be deleted ({})".format(
-                        subnet["SubnetId"], blackhole_acl_ids
-                    )
-                )
-                for blackhole_acl_id in blackhole_acl_ids:
-                    delete_network_acl(ec2_client, blackhole_acl_id)
+                restore_network_acls(ec2_client, target_subnets)
             else:
                 logger.info(
                     "[EKS] ({}) No subnets to rollback...".format(ng["NodeGroupName"])
@@ -456,19 +442,11 @@ def recover_az(
                 ]
 
                 # Check if instances are stopped. If not, check if they are stopping state, if they are stopping, fail activity. If terminated/shutting-down/pending/running, ignore them.
-                stopped_instances_ids = target_instances_ids[:]
-                stopping_instances_ids, ignore_instances_ids = [], []
-                for tid in target_instances_ids:
-                    if not instance_state(
-                        client=ec2_client, state="stopped", instance_ids=[tid]
-                    ):
-                        stopped_instances_ids.remove(tid)
-                        if instance_state(
-                            client=ec2_client, state="stopping", instance_ids=[tid]
-                        ):
-                            stopping_instances_ids.append(tid)
-                        else:
-                            ignore_instances_ids.append(tid)
+                (
+                    stopped_instances_ids,
+                    stopping_instances_ids,
+                    ignore_instances_ids,
+                ) = partition_instances_for_start(ec2_client, target_instances_ids)
 
                 if stopping_instances_ids:
                     raise FailedActivity(

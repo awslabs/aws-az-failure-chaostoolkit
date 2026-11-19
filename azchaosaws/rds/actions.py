@@ -80,6 +80,11 @@ def fail_az(
     paginator = rds_client.get_paginator("describe_db_instances")
 
     all_db_instances = [db for p in paginator.paginate() for db in p["DBInstances"]]
+    # Reused to look up cluster writer AZs without one describe call per cluster
+    instance_azs = {
+        db["DBInstanceIdentifier"]: db.get("AvailabilityZone")
+        for db in all_db_instances
+    }
     filtered_db_instances = list(
         filter(
             lambda x: x["AvailabilityZone"] == az
@@ -118,9 +123,13 @@ def fail_az(
             )
             continue
 
-        writer_az = rds_client.describe_db_instances(
-            DBInstanceIdentifier=writer_member["DBInstanceIdentifier"]
-        )["DBInstances"][0]["AvailabilityZone"]
+        writer_id = writer_member["DBInstanceIdentifier"]
+        if writer_id in instance_azs:
+            writer_az = instance_azs[writer_id]
+        else:
+            writer_az = rds_client.describe_db_instances(
+                DBInstanceIdentifier=writer_id
+            )["DBInstances"][0]["AvailabilityZone"]
 
         if writer_az != az:
             logger.warning(

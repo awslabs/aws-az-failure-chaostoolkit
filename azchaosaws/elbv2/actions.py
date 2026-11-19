@@ -8,7 +8,12 @@ from chaoslib.exceptions import FailedActivity
 from chaoslib.types import Configuration
 
 from azchaosaws import client
-from azchaosaws.helpers import read_state, validate_fail_az_path, write_state
+from azchaosaws.helpers import (
+    persist_state_on_error,
+    read_state,
+    validate_fail_az_path,
+    write_state,
+)
 from azchaosaws.log import logger
 from azchaosaws.utils import args_fmt
 
@@ -71,16 +76,21 @@ def fail_az(
     )
 
     elbv2_client = client("elbv2", configuration)
-    fail_az_state = {"LoadBalancers": []}
     lbs_state = []
+    fail_az_state = {
+        "AvailabilityZone": az,
+        "DryRun": dry_run,
+        "LoadBalancers": lbs_state,
+    }
 
-    target_az_lb_arns = get_lbs_by_az(elbv2_client, az)
+    # Single scan: descriptions already contain type, state and subnets per AZ
+    target_az_lbs = describe_lbs_by_az(elbv2_client, az)
 
-    if not target_az_lb_arns:
+    if not target_az_lbs:
         logger.warning("[ELBV2] No LBs in the target AZ found...")
         raise FailedActivity("[ELBV2] No LBs in the target AZ found...")
 
-    lb_arns = filter_lbs_by_tags(elbv2_client, target_az_lb_arns, tags)
+    lb_arns = sorted(filter_lbs_by_tags(elbv2_client, list(target_az_lbs), tags))
 
     if not lb_arns:
         logger.warning(
@@ -96,27 +106,48 @@ def fail_az(
         )
     )
 
-    for lb_arn in lb_arns:
-        lb_state = {}
-        lb_block = get_lb_subnets_by_az(elbv2_client, az, lb_arn)
+    with persist_state_on_error(
+        fail_az_state, state_path, "elbv2", lambda: not dry_run and bool(lbs_state)
+    ):
+        for lb_arn in lb_arns:
+            lb = target_az_lbs[lb_arn]
+            lb_name = lb["LoadBalancerName"]
 
-        if lb_block["Type"] != "application":
-            logger.warning(
-                "[ELBV2] Skipping ELB | LoadBalancerName: {} | ARN: {} | Type: {} | as it is not an Application Load Balancer".format(
-                    lb_block["LoadBalancerName"], lb_arn, lb_block["Type"]
+            if lb["Type"] != "application":
+                logger.warning(
+                    "[ELBV2] Skipping ELB | LoadBalancerName: {} | ARN: {} | Type: {} | as it is not an Application Load Balancer".format(
+                        lb_name, lb_arn, lb["Type"]
+                    )
                 )
-            )
-            continue
+                continue
 
-        if lb_block["TargetAZSubnetIds"]:
-            original_subnets = set(lb_block["OriginalSubnetIds"])
-            logger.info("[ELBV2] Original subnet(s) {}".format(str(original_subnets)))
+            if lb["State"]["Code"] != "active":
+                logger.warning(
+                    "[ELBV2] Skipping ELB | LoadBalancerName: {} | ARN: {} | as its state is {}, not active".format(
+                        lb_name, lb_arn, lb["State"]["Code"]
+                    )
+                )
+                continue
 
-            target_az_subnets = set(lb_block["TargetAZSubnetIds"])
-            logger.info("[ELBV2] Target subnet(s) {}".format(str(target_az_subnets)))
+            original_subnets = [z["SubnetId"] for z in lb["AvailabilityZones"]]
+            logger.info("[ELBV2] Original subnet(s) {}".format(original_subnets))
+
+            target_az_subnets = {
+                z["SubnetId"] for z in lb["AvailabilityZones"] if z["ZoneName"] == az
+            }
+            logger.info("[ELBV2] Target subnet(s) {}".format(target_az_subnets))
 
             # List of subnets to be changed to
-            subnets = sorted(list(original_subnets.difference(target_az_subnets)))
+            subnets = sorted(set(original_subnets).difference(target_az_subnets))
+
+            if len(subnets) < 2:
+                logger.warning(
+                    "[ELBV2] Skipping ELB | LoadBalancerName: {} | ARN: {} | as an ALB requires at least 2 AZs and only {} would remain. "
+                    "Ensure your ALB has at least 3 AZs to support the removal of 1 AZ.".format(
+                        lb_name, lb_arn, len(subnets)
+                    )
+                )
+                continue
 
             logger.warning(
                 "[ELBV2] Based on config provided, ALB will change subnets to {}".format(
@@ -124,32 +155,18 @@ def fail_az(
                 )
             )
 
-            set_subnets(
-                elbv2_client=elbv2_client,
-                load_balancer_names=[lb_block["LoadBalancerName"]],
-                subnet_ids=subnets,
-                dry_run=dry_run,
-            )
+            if not dry_run:
+                elbv2_client.set_subnets(LoadBalancerArn=lb_arn, Subnets=subnets)
 
             # Add to state
-            lb_state["LoadBalancerName"] = lb_block["LoadBalancerName"]
-            lb_state["Type"] = lb_block["Type"]
-            lb_state["Before"] = {"SubnetIds": list(original_subnets)}
-            lb_state["After"] = {"SubnetIds": list(subnets)}
-
-            # Add to state
-            lbs_state.append(lb_state)
-        else:
-            logger.warning(
-                "[ELBV2] Skipping ELB | LoadBalancerName: {} | ARN: {} | as subnets are not in targeted AZ for failure".format(
-                    lb_block["LoadBalancerName"], lb_arn
-                )
+            lbs_state.append(
+                {
+                    "LoadBalancerName": lb_name,
+                    "Type": lb["Type"],
+                    "Before": {"SubnetIds": original_subnets},
+                    "After": {"SubnetIds": subnets},
+                }
             )
-
-    # Add to state
-    fail_az_state["AvailabilityZone"] = az
-    fail_az_state["DryRun"] = dry_run
-    fail_az_state["LoadBalancers"] = lbs_state
 
     write_state(fail_az_state, state_path)
 
@@ -284,6 +301,18 @@ def get_subnets(client: boto3.client, subnet_ids: List[str]) -> List[str]:
     if invalid_subnets:
         raise FailedActivity("Invalid subnet id(s): {}".format(invalid_subnets))
     return subnet_ids_response
+
+
+def describe_lbs_by_az(client: boto3.client, az: str) -> Dict[str, Dict[str, Any]]:
+    """Returns {LoadBalancerArn: description} for load balancers that have the AZ enabled."""
+
+    results = {}
+    paginator = client.get_paginator("describe_load_balancers")
+    for p in paginator.paginate():
+        for lb in p["LoadBalancers"]:
+            if any(z["ZoneName"] == az for z in lb["AvailabilityZones"]):
+                results[lb["LoadBalancerArn"]] = lb
+    return results
 
 
 def get_lbs_by_az(client: boto3.client, az: str) -> List[str]:

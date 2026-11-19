@@ -7,7 +7,12 @@ from chaoslib.exceptions import FailedActivity
 from chaoslib.types import Configuration
 
 from azchaosaws import client
-from azchaosaws.helpers import read_state, validate_fail_az_path, write_state
+from azchaosaws.helpers import (
+    persist_state_on_error,
+    read_state,
+    validate_fail_az_path,
+    write_state,
+)
 from azchaosaws.log import logger
 from azchaosaws.utils import args_fmt
 
@@ -90,20 +95,22 @@ def fail_az(
 
     asg_client = client("autoscaling", configuration)
     ec2_client = client("ec2", configuration)
-    fail_az_state = {"AutoScalingGroups": []}
     asgs_state = []
+    fail_az_state = {
+        "AvailabilityZone": az,
+        "DryRun": dry_run,
+        "AutoScalingGroups": asgs_state,
+    }
 
-    tagged_asgs = set()
-    tagged_asgs_response = get_asg_by_tags(asg_client, tags)
-    for a in tagged_asgs_response["AutoScalingGroups"]:
-        tagged_asgs.add(a["AutoScalingGroupName"])
-    logger.info("[ASG] Tagged ASGs ({})".format(str(tagged_asgs)))
-
-    target_az_asgs = set(get_asgs_by_az(az, asg_client))
-    logger.info("[ASG] Target AZ ASGs ({})".format(str(target_az_asgs)))
-
-    # List of ASGs to be updated
-    asgs = list(tagged_asgs.intersection(target_az_asgs))
+    # Tagged ASGs that span the target AZ
+    tagged_asgs = get_asg_by_tags(asg_client, tags)["AutoScalingGroups"]
+    logger.info(
+        "[ASG] Tagged ASGs ({})".format(
+            [a["AutoScalingGroupName"] for a in tagged_asgs]
+        )
+    )
+    target_asgs = [a for a in tagged_asgs if az in a["AvailabilityZones"]]
+    asgs = [a["AutoScalingGroupName"] for a in target_asgs]
     logger.info("[ASG] Target ASGs ({})".format(str(asgs)))
 
     if not asgs:
@@ -118,28 +125,30 @@ def fail_az(
     )
 
     # For every ASG change subnets to non target AZ subnets
-    for asg in asgs:
-        results = {}
-
-        if asg_in_single_az(client=asg_client, asg=asg):
-            # If ASG is for single AZ
-            results = modify_capacity(client=asg_client, asg=asg, dry_run=dry_run)
-        else:
-            # If ASG is across multiple AZs
-            results = remove_az_subnets(
-                asg_client=asg_client,
-                ec2_client=ec2_client,
-                az=az,
-                asg=asg,
-                dry_run=dry_run,
-            )
-        # Add to state
-        asgs_state.append(results)
-
-    # Add to state
-    fail_az_state["AvailabilityZone"] = az
-    fail_az_state["DryRun"] = dry_run
-    fail_az_state["AutoScalingGroups"] = asgs_state
+    with persist_state_on_error(
+        fail_az_state, state_path, "asg", lambda: not dry_run and bool(asgs_state)
+    ):
+        for asg in target_asgs:
+            if len(asg["AvailabilityZones"]) == 1:
+                # If ASG is for single AZ
+                results = modify_capacity(
+                    client=asg_client,
+                    asg=asg["AutoScalingGroupName"],
+                    dry_run=dry_run,
+                    asg_description=asg,
+                )
+            else:
+                # If ASG is across multiple AZs
+                results = remove_az_subnets(
+                    asg_client=asg_client,
+                    ec2_client=ec2_client,
+                    az=az,
+                    asg=asg["AutoScalingGroupName"],
+                    dry_run=dry_run,
+                    asg_description=asg,
+                )
+            # Add to state
+            asgs_state.append(results)
 
     write_state(fail_az_state, state_path)
 
@@ -306,26 +315,21 @@ def get_asg_by_names(client: boto3.client, asg_names: List[str]) -> Dict[str, An
 
 
 def get_asg_by_tags(client: boto3.client, tags: List[Dict[str, str]]) -> Dict[str, Any]:
-    params = []
+    """Returns ASGs that have ALL of the provided tags."""
 
-    for tag in tags:
-        params.extend(
-            [
-                {"Name": "key", "Values": [tag["Key"]]},
-                {"Name": "value", "Values": [tag["Value"]]},
-            ]
-        )
+    # Filters are ANDed, and each tag:<key> filter matches that key/value pair
+    filters = [
+        {"Name": "tag:{}".format(t["Key"]), "Values": [t["Value"]]} for t in tags
+    ]
 
-    paginator = client.get_paginator("describe_tags")
-    results = set()
-    for p in paginator.paginate(Filters=params):
-        for a in p["Tags"]:
-            if a["ResourceType"] == "auto-scaling-group":
-                results.add(a["ResourceId"])
+    paginator = client.get_paginator("describe_auto_scaling_groups")
+    results = dict(AutoScalingGroups=[])
+    for p in paginator.paginate(Filters=filters):
+        results["AutoScalingGroups"].extend(p["AutoScalingGroups"])
 
-    if not results:
+    if not results["AutoScalingGroups"]:
         raise FailedActivity("No ASG(s) found with tag(s): {}.".format(tags))
-    return get_asg_by_names(client, list(results))
+    return results
 
 
 def get_asgs_by_az(az: str, client: boto3.client) -> List[str]:
@@ -372,6 +376,7 @@ def remove_az_subnets(
     az: str,
     asg: str,
     dry_run: bool = False,
+    asg_description: Dict[str, Any] = None,
 ) -> Dict[str, Any]:
     """Removes az subnets from ASG and suspends AZRebalance process
 
@@ -390,20 +395,12 @@ def remove_az_subnets(
     """
 
     results = {}
-    asg_response = get_asg_by_names(client=asg_client, asg_names=[asg])
+    if asg_description is None:
+        asg_description = get_asg_by_names(client=asg_client, asg_names=[asg])[
+            "AutoScalingGroups"
+        ][0]
 
-    # Suspend AZRebalance process
-    suspended_processes = asg_response["AutoScalingGroups"][0]["SuspendedProcesses"]
-    logger.info("[ASG] Suspending AZRebalance processes for ({})".format(asg))
-
-    if not dry_run:
-        suspend_processes(
-            client=asg_client, asg_names=[asg], scaling_processes=["AZRebalance"]
-        )
-
-    existing_subnets = asg_response["AutoScalingGroups"][0]["VPCZoneIdentifier"].split(
-        ","
-    )
+    existing_subnets = asg_description["VPCZoneIdentifier"].split(",")
 
     # Filter subnets that are NOT from the AZ of each ASG (from set a) -> list of subnets for every ASG (set B)
     existing_subnets_full = describe_subnets(
@@ -414,6 +411,18 @@ def remove_az_subnets(
         s["SubnetId"] for s in existing_subnets_full if s["AvailabilityZone"] != az
     ]
 
+    # Suspend AZRebalance process
+    suspended_processes = asg_description["SuspendedProcesses"]
+    az_rebalance_active = not any(
+        sp.get("ProcessName", None) == "AZRebalance" for sp in suspended_processes
+    )
+    logger.info("[ASG] Suspending AZRebalance processes for ({})".format(asg))
+
+    if not dry_run:
+        asg_client.suspend_processes(
+            AutoScalingGroupName=asg, ScalingProcesses=["AZRebalance"]
+        )
+
     logger.info(
         "[ASG] ASG ({}) will update its subnets from ({}) to ({})".format(
             asg, existing_subnets, non_az_subnets
@@ -422,17 +431,23 @@ def remove_az_subnets(
 
     if not dry_run:
         # Change subnets of ASG to only non failed AZ subnets
-        asg_client.update_auto_scaling_group(
-            AutoScalingGroupName=asg, VPCZoneIdentifier=",".join(non_az_subnets)
-        )
+        try:
+            asg_client.update_auto_scaling_group(
+                AutoScalingGroupName=asg, VPCZoneIdentifier=",".join(non_az_subnets)
+            )
+        except Exception:
+            # Undo the suspension so the ASG is not left half-modified without a state record
+            if az_rebalance_active:
+                asg_client.resume_processes(
+                    AutoScalingGroupName=asg, ScalingProcesses=["AZRebalance"]
+                )
+            raise
 
     # Return list of subnets, ASG and AZRebalance process state
     results["AutoScalingGroupName"] = asg
     results["Before"] = {
         "SubnetIds": existing_subnets,
-        "AZRebalance": not any(
-            sp.get("ProcessName", None) == "AZRebalance" for sp in suspended_processes
-        ),
+        "AZRebalance": az_rebalance_active,
     }
     results["After"] = {"SubnetIds": non_az_subnets, "AZRebalance": False}
 
@@ -454,6 +469,7 @@ def modify_capacity(
     min_size=0,
     max_size=0,
     desired_cap=0,
+    asg_description: Dict[str, Any] = None,
 ) -> Dict[str, Any]:
     """Modify min, max and desired capacity to 0
 
@@ -474,11 +490,14 @@ def modify_capacity(
     """
 
     results = {}
-    asg_response = get_asg_by_names(client, asg_names=[asg])
+    if asg_description is None:
+        asg_description = get_asg_by_names(client, asg_names=[asg])[
+            "AutoScalingGroups"
+        ][0]
 
-    orig_min_size = asg_response["AutoScalingGroups"][0]["MinSize"]
-    orig_max_size = asg_response["AutoScalingGroups"][0]["MaxSize"]
-    orig_desired_cap = asg_response["AutoScalingGroups"][0]["DesiredCapacity"]
+    orig_min_size = asg_description["MinSize"]
+    orig_max_size = asg_description["MaxSize"]
+    orig_desired_cap = asg_description["DesiredCapacity"]
 
     logger.info(
         "[ASG] Setting min, max and desired capacity for ({}) to {}, {} and {}".format(

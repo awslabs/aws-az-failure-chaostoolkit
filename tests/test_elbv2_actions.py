@@ -65,6 +65,7 @@ def get_mock_paginate(operation_name):
                                 "LoadBalancerArn": "arn:aws:elasticloadbalancing:ap-southeast-1:123456789012:loadbalancer/app/my-load-balancer/50dc6c495c0c9188",
                                 "LoadBalancerName": "my-load-balancer",
                                 "Type": "application",
+                                "State": {"Code": "active"},
                                 "AvailabilityZones": [
                                     {
                                         "ZoneName": "ap-southeast-1a",

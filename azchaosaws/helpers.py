@@ -1,6 +1,7 @@
 import json
 import os
-from typing import Any, Dict
+from contextlib import contextmanager
+from typing import Any, Callable, Dict
 
 from chaoslib.exceptions import FailedActivity
 
@@ -58,3 +59,24 @@ def read_state(path: str) -> Dict[str, Any]:
     with open((path)) as f:
         state = json.load(f)
     return state
+
+
+@contextmanager
+def persist_state_on_error(
+    state: Dict[str, Any], path: str, service: str, has_changes: Callable[[], bool]
+):
+    """Write the (partial) state file if the wrapped block raises after making changes.
+
+    Without this, a failure part way through fail_az leaves resources modified with no
+    state file for recover_az to roll them back from.
+    """
+    try:
+        yield
+    except Exception:
+        if has_changes():
+            write_state(state, path)
+            logger.error(
+                "[{}] fail_az failed part way through. Partial state of the changes made so far written to ({}), "
+                "run recover_az to roll them back.".format(service.upper(), path)
+            )
+        raise

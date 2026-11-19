@@ -8,12 +8,33 @@
   missing instances in large accounts; `instance_state` only checked the first reservation
 - `rds.actions.fail_az` crashed on DB clusters without a writer (e.g. Aurora Global Database secondary clusters)
 - `elb.actions` was not exposed through `discover()`
+- `fail_az` for `asg`, `ec2`, `eks`, `elb` and `elbv2` now writes the state file for the changes made so far
+  when it fails part way through, so `recover_az` can roll them back (previously no state file was written)
+- `elbv2.actions.fail_az` skips ALBs that would be left with fewer than 2 AZs, non-ALBs and non-active LBs
+  instead of aborting the whole action (a 2-AZ NLB previously aborted it)
+- `asg.actions.fail_az` matched multiple tags incorrectly (unpaired key/value `describe_tags` filters);
+  now uses `describe_auto_scaling_groups` with `tag:<key>` filters. If updating subnets fails after
+  `AZRebalance` was suspended, the suspension is undone
+- `eks.actions.fail_az` skips tagged clusters without managed nodegroups in the AZ (e.g. Fargate/Karpenter only)
+  instead of aborting; it fails without changing anything if no cluster has targets
+- `ec2`/`eks` `recover_az` can be safely re-run after a partial rollback: ACLs are restored using the subnets'
+  current associations, subnets moved to another ACL since `fail_az` are left alone, and already-deleted
+  blackhole ACLs are ignored
+- `elasticache.actions.fail_az`: waiting between failovers in the same cluster was broken (it expected N recovery
+  events for the Nth shard, matched events from before the failover, and measured CPU instead of wall time).
+  It now waits for a recovery event after the failover, and a wait timeout no longer marks the failover as failed
+- Omitting `dry_run` raised `KeyError` instead of the intended error message
 
 ### Changed
 - `elasticache.actions.fail_az` now allows up to 15 shards per rolling 24 hours, matching the current
   `TestFailover` API limit (was 5)
 - Logging now goes through the `chaostoolkit` logger on Chaos Toolkit >= 1.19 / chaostoolkit-lib >= 1.42,
   so extension messages appear in `chaostoolkit.log`. `logzero` is no longer a dependency
+- Fewer AWS API calls: ASG uses a single tag-filtered describe instead of `describe_tags` + a full scan +
+  repeated describes per ASG; ELBv2 reuses the initial scan instead of describing each LB again; RDS
+  looks up cluster writer AZs from the instances already fetched; MQ uses `describe_broker` (tags and subnets) and
+  one batched `describe_subnets` (`mq:ListTags` is no longer used); `ec2`/`eks` `recover_az` check instance
+  states with one batched describe instead of two calls per instance
 - `ec2.actions` logs a warning for instances with unsupported lifecycles (e.g. `capacity-block`) instead of
   silently skipping them
 - `.ruff.toml` moved to the `[lint]` section and pins the classic rule set (`E4`, `E7`, `E9`, `F`) so newer ruff versions don't enable extra rules
