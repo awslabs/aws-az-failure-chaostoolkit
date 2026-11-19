@@ -13,6 +13,11 @@ fmt:
 	black .
 	ruff check --fix azchaosaws/ tests/
 
+.PHONY: fmt-check
+fmt-check:
+	isort --check-only --diff .
+	black --check .
+
 .PHONY: lint
 lint:
 	ruff check azchaosaws/ tests/

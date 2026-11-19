@@ -17,6 +17,13 @@
 - `ec2.actions` logs a warning for instances with unsupported lifecycles (e.g. `capacity-block`) instead of
   silently skipping them
 - `.ruff.toml` moved to the `[lint]` section and pins the classic rule set (`E4`, `E7`, `E9`, `F`) so newer ruff versions don't enable extra rules
+- CI: bumped to current action versions (`checkout@v7`, `setup-python@v7`, `codeql-action@v4`,
+  `action-gh-release@v3`), tests run on Python 3.8 - 3.15, lint checks formatting (`make fmt-check`)
+  instead of rewriting files, Dependabot also updates GitHub Actions
+- Release: build with `python -m build` and publish to PyPI / TestPyPI via Trusted Publishing
+  (`pypa/gh-action-pypi-publish`) instead of username/password
+- Packaging: sdist now includes `requirements*.txt` (building/installing from the sdist failed without them);
+  removed `tests_require`/`pytest_runner`; `description-file` -> `description_file`; isort uses the black profile
 - `make lint`/`make fmt` use `ruff check`; `make test` runs `pytest` directly (`setup.py test` was removed from setuptools)
 
 ## [0.1.10][] - 2023-10-21
