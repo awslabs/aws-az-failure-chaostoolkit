@@ -3,7 +3,8 @@ import os
 from typing import Any, Dict
 
 from chaoslib.exceptions import FailedActivity
-from logzero import logger
+
+from azchaosaws.log import logger
 
 
 def validate_fail_az_path(fail_if_exists: bool, path: str, service: str) -> str:

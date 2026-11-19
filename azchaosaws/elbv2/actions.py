@@ -6,10 +6,10 @@ import boto3
 from botocore.exceptions import ClientError
 from chaoslib.exceptions import FailedActivity
 from chaoslib.types import Configuration
-from logzero import logger
 
 from azchaosaws import client
 from azchaosaws.helpers import read_state, validate_fail_az_path, write_state
+from azchaosaws.log import logger
 from azchaosaws.utils import args_fmt
 
 __all__ = ["fail_az", "recover_az"]

@@ -6,9 +6,9 @@ from typing import Any, Dict, List
 import boto3
 from chaoslib.exceptions import FailedActivity
 from chaoslib.types import Configuration
-from logzero import logger
 
 from azchaosaws import client
+from azchaosaws.log import logger
 from azchaosaws.utils import args_fmt
 
 __all__ = ["fail_az"]
@@ -170,7 +170,7 @@ def get_brokers_by_tags_and_az(
     paginator = mq_client.get_paginator("list_brokers")
     brokers = []
     for p in paginator.paginate():
-        brokers = [bs for bs in p["BrokerSummaries"]]
+        brokers.extend(p["BrokerSummaries"])
 
     filtered_brokers = []
     for b in brokers:

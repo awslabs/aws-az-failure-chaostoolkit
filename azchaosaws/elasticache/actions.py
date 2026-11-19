@@ -7,13 +7,16 @@ import boto3
 from botocore.exceptions import WaiterError
 from chaoslib.exceptions import FailedActivity
 from chaoslib.types import Configuration
-from logzero import logger
 
 from azchaosaws import client
+from azchaosaws.log import logger
 from azchaosaws.utils import args_fmt
 from azchaosaws.waiters import cluster_available_waiter
 
 __all__ = ["fail_az"]
+
+# https://docs.aws.amazon.com/AmazonElastiCache/latest/APIReference/API_TestFailover.html
+MAX_TEST_FAILOVER_SHARDS = 15
 
 
 @args_fmt
@@ -25,7 +28,7 @@ def fail_az(
     configuration: Configuration = None,
 ) -> Dict[str, Any]:
     """
-    This function forces a failover for elasticache. If it runs in cluster mode, it forces failover for every primary node specified (max up to 5 in every 24hours).
+    This function forces a failover for elasticache. If it runs in cluster mode, it forces failover for every primary node specified (max up to 15 shards in every rolling 24 hours).
     If it runs in non-cluster mode, it forces failover if the primary node is in the target AZ.
 
     Note: You will need to provide the replicationgroupdids for clusters where Cluster mode is enabled. Otherwise, they will not be affected. If there are
@@ -119,17 +122,17 @@ def fail_az(
     else:
         nodes = cluster_mode_disabled_nodes[:]
 
-    # Log as warning say cant exceed more than 5 primary nodes per 24 hours rolling window
-    if len(nodes) > 5:
+    # TestFailover can be called on at most MAX_TEST_FAILOVER_SHARDS shards in any rolling 24 hour window
+    if len(nodes) > MAX_TEST_FAILOVER_SHARDS:
         raise FailedActivity(
-            "[{}] {} primary nodes found in az {}. Should not exceed more than 5 due to hard limits of ElastiCache API.".format(
-                "ECache", len(nodes), az
+            "[{}] {} primary nodes found in az {}. Should not exceed more than {} due to hard limits of ElastiCache API.".format(
+                "ECache", len(nodes), az, MAX_TEST_FAILOVER_SHARDS
             )
         )
 
     logger.warning(
-        "[{}] {} primary nodes found in az {}. If failover exceeds more than 5 within the last 24hours, it will fail and hit hard limits.".format(
-            "ECache", len(nodes), az
+        "[{}] {} primary nodes found in az {}. If failover exceeds more than {} within the last 24hours, it will fail and hit hard limits.".format(
+            "ECache", len(nodes), az, MAX_TEST_FAILOVER_SHARDS
         )
     )
 

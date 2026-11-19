@@ -11,15 +11,15 @@ install-dev: install
 fmt:
 	isort .
 	black .
-	ruff --fix azchaosaws/ tests/
+	ruff check --fix azchaosaws/ tests/
 
 .PHONY: lint
 lint:
-	ruff azchaosaws/ tests/
+	ruff check azchaosaws/ tests/
 
 .PHONY: test
 test:
-	python setup.py test
+	pytest
 
 .PHONY: build
 build: install-dev

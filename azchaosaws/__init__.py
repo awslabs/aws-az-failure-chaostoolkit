@@ -9,7 +9,8 @@ import boto3
 from chaoslib.discovery.discover import discover_actions, initialize_discovery_result
 from chaoslib.exceptions import InterruptExecution
 from chaoslib.types import Configuration, DiscoveredActivities, Discovery
-from logzero import logger
+
+from azchaosaws.log import logger
 
 __all__ = ["discover", "__version__", "client"]
 __version__ = "0.1.10"
@@ -65,6 +66,7 @@ def __load_exported_activities() -> List[DiscoveredActivities]:
     activities = []
     activities.extend(discover_actions("azchaosaws.ec2.actions"))
     activities.extend(discover_actions("azchaosaws.eks.actions"))
+    activities.extend(discover_actions("azchaosaws.elb.actions"))
     activities.extend(discover_actions("azchaosaws.elbv2.actions"))
     activities.extend(discover_actions("azchaosaws.asg.actions"))
     activities.extend(discover_actions("azchaosaws.rds.actions"))

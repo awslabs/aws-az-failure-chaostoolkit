@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 import os
 import time
-from collections import defaultdict
 from copy import deepcopy
 from typing import Any, Dict, List
 
@@ -9,10 +8,10 @@ import boto3
 from botocore.exceptions import ClientError
 from chaoslib.exceptions import FailedActivity
 from chaoslib.types import Configuration
-from logzero import logger
 
 from azchaosaws import client
 from azchaosaws.helpers import read_state, validate_fail_az_path, write_state
+from azchaosaws.log import logger
 from azchaosaws.utils import args_fmt
 
 __all__ = ["fail_az", "recover_az"]
@@ -444,32 +443,39 @@ def list_instances_by_lifecycle(
     client: boto3.client, filters: List[Dict[str, Any]]
 ) -> Dict[str, Any]:
     logger.debug("[EC2] EC2 instances filter: ({})".format(str(filters)))
-    response = client.describe_instances(Filters=filters)
-    logger.debug("[EC2] Filtered instances: ({})".format(str(response)))
+    instances = describe_instances(client, Filters=filters)
+    logger.debug("[EC2] Filtered instances: ({})".format(str(instances)))
 
-    instances_lifecycle = defaultdict(List)
-    for reservation in response["Reservations"]:
-        for instance in reservation["Instances"]:
-            lifecycle = instance.get("InstanceLifecycle", "normal")
-            if lifecycle not in instances_lifecycle.keys():
-                instances_lifecycle[lifecycle] = []
-            instances_lifecycle[lifecycle].append(instance["InstanceId"])
-
-    return instances_lifecycle
+    return group_instances_by_lifecycle(instances)
 
 
 def get_instance_lifecycle_by_ids(
     client: boto3.client, instance_ids: List[str]
 ) -> Dict:
-    res = client.describe_instances(InstanceIds=instance_ids)
+    instances = describe_instances(client, InstanceIds=instance_ids)
 
-    instances_lifecycle = defaultdict(List)
-    for reservation in res["Reservations"]:
-        for instance in reservation["Instances"]:
-            lifecycle = instance.get("InstanceLifecycle", "normal")
-            if lifecycle not in instances_lifecycle.keys():
-                instances_lifecycle[lifecycle] = []
-            instances_lifecycle[lifecycle].append(instance["InstanceId"])
+    return group_instances_by_lifecycle(instances)
+
+
+def describe_instances(client: boto3.client, **params) -> List[Dict[str, Any]]:
+    """Describes EC2 instances across all result pages."""
+
+    paginator = client.get_paginator("describe_instances")
+    return [
+        instance
+        for p in paginator.paginate(**params)
+        for reservation in p["Reservations"]
+        for instance in reservation["Instances"]
+    ]
+
+
+def group_instances_by_lifecycle(
+    instances: List[Dict[str, Any]],
+) -> Dict[str, List[str]]:
+    instances_lifecycle = {}
+    for instance in instances:
+        lifecycle = instance.get("InstanceLifecycle", "normal")
+        instances_lifecycle.setdefault(lifecycle, []).append(instance["InstanceId"])
 
     return instances_lifecycle
 
@@ -492,14 +498,9 @@ def stop_instances_any_lifecycle(
     if "spot" in instance_lifecycles:
         spot_request_ids = []
 
-        response = client.describe_instances(InstanceIds=instance_lifecycles["spot"])
-
-        for reservation in response["Reservations"]:
-            for inst in reservation["Instances"]:
-                lifecycle = inst.get("InstanceLifecycle", "normal")
-
-                if lifecycle == "spot":
-                    spot_request_ids.append(inst["SpotInstanceRequestId"])
+        for inst in describe_instances(client, InstanceIds=instance_lifecycles["spot"]):
+            if inst.get("InstanceLifecycle", "normal") == "spot":
+                spot_request_ids.append(inst["SpotInstanceRequestId"])
 
         logger.info("[EC2] Spot request IDs: {}".format(spot_request_ids))
 
@@ -558,6 +559,14 @@ def stop_instances_any_lifecycle(
 
     if "scheduled" in instance_lifecycles:
         raise FailedActivity("[EC2] Scheduled instances not supported...")
+
+    unsupported_lifecycles = set(instance_lifecycles) - {"normal", "spot"}
+    for lifecycle in sorted(unsupported_lifecycles):
+        logger.warning(
+            "[EC2] Skipping instances with unsupported lifecycle '{}': {}".format(
+                lifecycle, instance_lifecycles[lifecycle]
+            )
+        )
     return results
 
 
@@ -840,17 +849,13 @@ def network_failure(
 
 
 def instance_state(client: boto3.client, state: str, instance_ids: List[str]) -> bool:
-    instances = client.describe_instances(InstanceIds=instance_ids)
+    instances = describe_instances(client, InstanceIds=instance_ids)
     logger.debug("[EC2] instances ({})".format(str(instances)))
 
-    if instances["Reservations"]:
-        for i in instances["Reservations"][0]["Instances"]:
-            if i["State"]["Name"] != state:
-                return False
-    else:
+    if not instances:
         return False
 
-    return True
+    return all(i["State"]["Name"] == state for i in instances)
 
 
 def instance_failure(

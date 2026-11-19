@@ -6,9 +6,9 @@ from typing import Any, Dict, List
 import boto3
 from chaoslib.exceptions import FailedActivity
 from chaoslib.types import Configuration
-from logzero import logger
 
 from azchaosaws import client
+from azchaosaws.log import logger
 from azchaosaws.utils import args_fmt
 
 __all__ = ["fail_az"]
@@ -108,6 +108,15 @@ def fail_az(
         writer_member = next(
             filter(lambda x: x["IsClusterWriter"], cluster["DBClusterMembers"]), None
         )
+
+        # e.g. Aurora Global Database secondary clusters have no writer
+        if writer_member is None:
+            logger.warning(
+                "[RDS] DB cluster {} has no writer instance, skipping".format(
+                    cluster["DBClusterIdentifier"]
+                )
+            )
+            continue
 
         writer_az = rds_client.describe_db_instances(
             DBInstanceIdentifier=writer_member["DBInstanceIdentifier"]

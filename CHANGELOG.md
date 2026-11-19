@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+### Fixed
+- `mq.actions.fail_az` only considered brokers on the last page of `list_brokers` results
+- `ec2.actions` (and `eks.actions` instance failure) did not paginate `describe_instances`,
+  missing instances in large accounts; `instance_state` only checked the first reservation
+- `rds.actions.fail_az` crashed on DB clusters without a writer (e.g. Aurora Global Database secondary clusters)
+- `elb.actions` was not exposed through `discover()`
+
+### Changed
+- `elasticache.actions.fail_az` now allows up to 15 shards per rolling 24 hours, matching the current
+  `TestFailover` API limit (was 5)
+- Logging now goes through the `chaostoolkit` logger on Chaos Toolkit >= 1.19 / chaostoolkit-lib >= 1.42,
+  so extension messages appear in `chaostoolkit.log`. `logzero` is no longer a dependency
+- `ec2.actions` logs a warning for instances with unsupported lifecycles (e.g. `capacity-block`) instead of
+  silently skipping them
+- `.ruff.toml` moved to the `[lint]` section and pins the classic rule set (`E4`, `E7`, `E9`, `F`) so newer ruff versions don't enable extra rules
+- `make lint`/`make fmt` use `ruff check`; `make test` runs `pytest` directly (`setup.py test` was removed from setuptools)
+
 ## [0.1.10][] - 2023-10-21
 [0.1.10]: https://github.com/awslabs/aws-az-failure-chaostoolkit/tree/v0.1.10
 
