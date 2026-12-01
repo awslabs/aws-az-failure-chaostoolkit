@@ -1,2 +1,2 @@
-chaostoolkit-lib>=1.1.2
+chaostoolkit-lib>=1.44.0
 boto3>=1.18.32,<2.0.0
