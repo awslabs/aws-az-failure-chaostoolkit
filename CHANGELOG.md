@@ -51,6 +51,9 @@
 - `ec2.actions` logs a warning for instances with unsupported lifecycles (e.g. `capacity-block`) instead of
   silently skipping them
 - `.ruff.toml` moved to the `[lint]` section and pins the classic rule set (`E4`, `E7`, `E9`, `F`) so newer ruff versions don't enable extra rules
+- CI: removed the custom CodeQL workflow — the repository uses GitHub's default CodeQL setup,
+  which rejects results from advanced-configuration workflows; Python 3.8/3.9 jobs run on
+  `ubuntu-24.04` since `ubuntu-latest` no longer provides them
 - CI: bumped to current action versions (`checkout@v7`, `setup-python@v7`, `codeql-action@v4`,
   `action-gh-release@v3`), tests run on Python 3.8 - 3.15, lint checks formatting (`make fmt-check`)
   instead of rewriting files, Dependabot also updates GitHub Actions
