@@ -1,0 +1,17 @@
+{
+  "name": "azchaosaws-it-ec2",
+  "private": true,
+  "version": "0.0.0",
+  "description": "CDK app provisioning the EC2 integration test environment for aws-az-failure-chaostoolkit",
+  "scripts": {
+    "cdk": "cdk"
+  },
+  "devDependencies": {
+    "aws-cdk": "^2.1100.0",
+    "aws-cdk-lib": "^2.220.0",
+    "constructs": "^10.4.0",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.9.0",
+    "@types/node": "^22.0.0"
+  }
+}

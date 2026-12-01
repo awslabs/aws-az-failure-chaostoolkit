@@ -114,3 +114,8 @@ ci.bash
 experiment.yaml
 discovery.json
 journal.json
+# integration test CDK app
+integration/**/node_modules/
+integration/**/cdk.out/
+integration/**/cdk.outputs.json
+integration/**/cdk.context.json

@@ -293,3 +293,17 @@ See [CONTRIBUTING](CONTRIBUTING.md#security-issue-notifications) for more inform
 ## License
 
 This project is licensed under the Apache-2.0 License.
+
+## Integration test (maintainers)
+
+An opt-in integration test runs the EC2 network `fail_az`/`recover_az` cycle against a real AWS account, using a dedicated zero-cost VPC (isolated subnets only — no instances, no NAT) deployed via the CDK app in `integration/ec2/cdk` and destroyed afterwards.
+
+Requirements: Node.js >= 20 and the `chaostoolkit` CLI (in requirements-dev). No `cdk bootstrap` needed: the test synthesizes the CDK app and deploys the template via plain CloudFormation.
+
+Two tests run against the same throwaway VPC: one calls the Python API directly; one drives the `chaos` CLI with `tests/integration/experiment-ec2-network.yaml` to verify the Chaos Toolkit layer (experiment loading, env-var substitution, string->bool coercion, rollbacks). Never point it at an account with production workloads.
+
+```bash
+AWS_PROFILE=your-sandbox-profile AWS_REGION=ap-southeast-1 make integration-test
+```
+
+The test refuses to run unless `AZCT_INTEGRATION=1` (set by the make target), `AWS_PROFILE` and `AWS_REGION` are all explicitly set, and it verifies the target subnets carry the `azchaosaws-integration-test` tag before mutating anything.
