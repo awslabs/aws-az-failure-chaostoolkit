@@ -1,19 +1,22 @@
 # -*- coding: utf-8 -*-
-import math
-from time import process_time, sleep
+from datetime import datetime, timezone
+from time import sleep
 from typing import Any, Dict, List
 
 import boto3
 from botocore.exceptions import WaiterError
 from chaoslib.exceptions import FailedActivity
 from chaoslib.types import Configuration
-from logzero import logger
 
 from azchaosaws import client
+from azchaosaws.log import logger
 from azchaosaws.utils import args_fmt
 from azchaosaws.waiters import cluster_available_waiter
 
 __all__ = ["fail_az"]
+
+# https://docs.aws.amazon.com/AmazonElastiCache/latest/APIReference/API_TestFailover.html
+MAX_TEST_FAILOVER_SHARDS = 15
 
 
 @args_fmt
@@ -25,7 +28,7 @@ def fail_az(
     configuration: Configuration = None,
 ) -> Dict[str, Any]:
     """
-    This function forces a failover for elasticache. If it runs in cluster mode, it forces failover for every primary node specified (max up to 5 in every 24hours).
+    This function forces a failover for elasticache. If it runs in cluster mode, it forces failover for every primary node specified (max up to 15 shards in every rolling 24 hours).
     If it runs in non-cluster mode, it forces failover if the primary node is in the target AZ.
 
     Note: You will need to provide the replicationgroupdids for clusters where Cluster mode is enabled. Otherwise, they will not be affected. If there are
@@ -119,17 +122,17 @@ def fail_az(
     else:
         nodes = cluster_mode_disabled_nodes[:]
 
-    # Log as warning say cant exceed more than 5 primary nodes per 24 hours rolling window
-    if len(nodes) > 5:
+    # TestFailover can be called on at most MAX_TEST_FAILOVER_SHARDS shards in any rolling 24 hour window
+    if len(nodes) > MAX_TEST_FAILOVER_SHARDS:
         raise FailedActivity(
-            "[{}] {} primary nodes found in az {}. Should not exceed more than 5 due to hard limits of ElastiCache API.".format(
-                "ECache", len(nodes), az
+            "[{}] {} primary nodes found in az {}. Should not exceed more than {} due to hard limits of ElastiCache API.".format(
+                "ECache", len(nodes), az, MAX_TEST_FAILOVER_SHARDS
             )
         )
 
     logger.warning(
-        "[{}] {} primary nodes found in az {}. If failover exceeds more than 5 within the last 24hours, it will fail and hit hard limits.".format(
-            "ECache", len(nodes), az
+        "[{}] {} primary nodes found in az {}. If failover exceeds more than {} within the last 24hours, it will fail and hit hard limits.".format(
+            "ECache", len(nodes), az, MAX_TEST_FAILOVER_SHARDS
         )
     )
 
@@ -184,18 +187,15 @@ def fail_az(
     # Failover cluster mode enabled nodes (includes waiter)
     for replication_group_id in cluster_nodes_lookup.keys():
         nodes = cluster_nodes_lookup[replication_group_id]
-        # Multiply the delay time for slack
-        duration = (delay / 60) * 2
-        while duration < 2:
-            duration *= 2
-        duration = int(duration)
         for count, node in enumerate(nodes, start=1):
-            try:
-                logger.warning(
-                    "[{}] Based on config provided, ElastiCache {} {} will failover (cluster mode enabled)".format(
-                        "ECache", node["ReplicationGroupId"], node["NodeGroupId"]
-                    )
+            logger.warning(
+                "[{}] Based on config provided, ElastiCache {} {} will failover (cluster mode enabled)".format(
+                    "ECache", node["ReplicationGroupId"], node["NodeGroupId"]
                 )
+            )
+            # Only events after this point count towards this node's recovery
+            failover_started_at = datetime.now(timezone.utc)
+            try:
                 if not dry_run:
                     response = ec_client.test_failover(
                         ReplicationGroupId=node["ReplicationGroupId"],
@@ -204,62 +204,61 @@ def fail_az(
                     logger.debug(response)
 
                 success_failover_nodes.append(node)
-
-                if not dry_run:
-                    # Wait for node replacement to complete
-                    try:
-                        logger.warning(
-                            "[ECache] [Node count: ({})] [Waiter] Starting to wait for node replacement of ({}) to complete with delay({}), max_attempts({}) and events duration({})...".format(
-                                count,
-                                node["CacheClusterId"],
-                                delay,
-                                max_attempts,
-                                duration,
-                            )
-                        )
-                        waiter = cluster_available_waiter(
-                            client=ec_client,
-                            count=count,
-                            cache_node_id=cache_node_id,
-                            delay=delay,
-                            max_attempts=max_attempts,
-                        )
-                        begin = process_time()
-                        waiter.wait(
-                            SourceIdentifier=node["CacheClusterId"],
-                            SourceType="cache-cluster",
-                            Duration=duration,
-                        )
-                        end = process_time()
-                        # Get elapsed in seconds and round up
-                        elapsed_time = math.ceil(begin - end)
-                        logger.warning(
-                            "[ECache] [Node count: ({})] [Waiter] Node replacement for ({}) completed...".format(
-                                count, node["CacheClusterId"]
-                            )
-                        )
-                        logger.warning(
-                            "[ECache] [Node count: ({})] Redundant sleep for 15 seconds...".format(
-                                count
-                            )
-                        )
-                        sleep(15)
-                        elapsed_time += 15
-                        # Convert to minutes and round up
-                        elapsed_time = math.ceil(elapsed_time / 60)
-                        duration += elapsed_time  # Extend duration
-                    except WaiterError as e:
-                        if "Max attempts exceeded" in str(e):
-                            logger.error(
-                                "[ECache] Waiting for node replacement not completed after {} seconds as max attemps exceeded".format(
-                                    delay * max_attempts
-                                )
-                            )
             except Exception as e:
                 failed_nodes.append(node)
                 logger.error(
                     "[ECache] Failed issuing a test failover for {} {}: {}".format(
                         node["ReplicationGroupId"], node["NodeGroupId"], str(e)
+                    )
+                )
+                continue
+
+            if dry_run:
+                continue
+
+            # Wait for node replacement to complete before the next failover in the same replication group
+            logger.warning(
+                "[ECache] [Node count: ({})] [Waiter] Starting to wait for node replacement of ({}) to complete with delay({}), max_attempts({})...".format(
+                    count, node["CacheClusterId"], delay, max_attempts
+                )
+            )
+            try:
+                waiter = cluster_available_waiter(
+                    client=ec_client,
+                    cache_node_id=cache_node_id,
+                    delay=delay,
+                    max_attempts=max_attempts,
+                )
+                waiter.wait(
+                    SourceIdentifier=node["CacheClusterId"],
+                    SourceType="cache-cluster",
+                    StartTime=failover_started_at,
+                )
+                logger.warning(
+                    "[ECache] [Node count: ({})] [Waiter] Node replacement for ({}) completed...".format(
+                        count, node["CacheClusterId"]
+                    )
+                )
+                logger.warning(
+                    "[ECache] [Node count: ({})] Redundant sleep for 15 seconds...".format(
+                        count
+                    )
+                )
+                sleep(15)
+            except WaiterError as e:
+                # The failover itself was issued; only the wait timed out
+                logger.error(
+                    "[ECache] Waiting for node replacement of ({}) did not complete (max {} seconds): {}".format(
+                        node["CacheClusterId"], delay * max_attempts, str(e)
+                    )
+                )
+            except Exception as e:
+                # The failover itself was issued; the wait failed for another reason (e.g. missing
+                # elasticache:DescribeEvents permission). A subsequent failover in the same
+                # replication group may fail while this replacement is still in progress.
+                logger.error(
+                    "[ECache] Error while waiting for node replacement of ({}): {}".format(
+                        node["CacheClusterId"], str(e)
                     )
                 )
 

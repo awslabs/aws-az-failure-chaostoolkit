@@ -41,7 +41,7 @@ def test_fail_az_eks_instance(client):
         }
     }
 
-    mock_client.describe_instances.return_value = {
+    describe_instances_page = {
         "Reservations": [
             {
                 "Instances": [
@@ -50,6 +50,11 @@ def test_fail_az_eks_instance(client):
             }
         ]
     }
+    mock_client.get_paginator = lambda op: (
+        MagicMock(paginate=MagicMock(return_value=[describe_instances_page]))
+        if op == "describe_instances"
+        else get_mock_paginate(op)
+    )
 
     fail_az(az=az, dry_run=dry_run, state_path=state_path, failure_type=failure_type)
 

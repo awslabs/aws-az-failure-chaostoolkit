@@ -1,7 +1,18 @@
 import os
 from unittest.mock import MagicMock, patch
 
-from azchaosaws.ec2.actions import fail_az
+from azchaosaws.ec2.actions import fail_az, instance_state
+
+
+def mock_paginators(pages_by_operation):
+    """Return a get_paginator stub yielding the given pages per operation."""
+
+    def get_paginator(operation_name):
+        return MagicMock(
+            paginate=MagicMock(return_value=pages_by_operation.get(operation_name, []))
+        )
+
+    return get_paginator
 
 
 @patch("azchaosaws.ec2.actions.client", autospec=True)
@@ -14,15 +25,24 @@ def test_fail_az_normal_instance(client):
     state_path = "test_fail_az_normal_instance.json"
     normal_inst_id = "i-12345678901234567"
 
-    mock_client.describe_instances.return_value = {
-        "Reservations": [
-            {
-                "Instances": [
-                    {"InstanceId": normal_inst_id, "InstanceLifecycle": "normal"}
-                ]
-            }
-        ]
-    }
+    mock_client.get_paginator = mock_paginators(
+        {
+            "describe_instances": [
+                {
+                    "Reservations": [
+                        {
+                            "Instances": [
+                                {
+                                    "InstanceId": normal_inst_id,
+                                    "InstanceLifecycle": "normal",
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }
+    )
 
     fail_az(az=az, dry_run=dry_run, failure_type=failure_type, state_path=state_path)
 
@@ -46,7 +66,7 @@ def test_fail_az_spot_instance(client):
     one_time_spot_instance_req_id = "sir-1a2b3c4d"
     persistent_spot_instance_req_id = "sir-2b2b3c4d"
 
-    mock_client.describe_instances.return_value = {
+    describe_instances_page = {
         "Reservations": [
             {
                 "Instances": [
@@ -64,8 +84,7 @@ def test_fail_az_spot_instance(client):
             }
         ]
     }
-
-    mock_client.get_paginator.return_value.paginate.return_value = [
+    spot_requests_pages = [
         {
             "SpotInstanceRequests": [
                 {
@@ -81,6 +100,12 @@ def test_fail_az_spot_instance(client):
             ],
         }
     ]
+    mock_client.get_paginator = mock_paginators(
+        {
+            "describe_instances": [describe_instances_page],
+            "describe_spot_instance_requests": spot_requests_pages,
+        }
+    )
 
     fail_az(az=az, dry_run=dry_run, failure_type=failure_type, state_path=state_path)
 
@@ -191,3 +216,62 @@ def test_fail_az_network(client):
     )
 
     os.remove(state_path)
+
+
+@patch("azchaosaws.ec2.actions.client", autospec=True)
+def test_fail_az_instance_paginates_describe_instances(client):
+    mock_client = MagicMock()
+    client.return_value = mock_client
+    state_path = "test_fail_az_instance_paginates.json"
+    page_1_inst_id = "i-11111111111111111"
+    page_2_inst_id = "i-22222222222222222"
+
+    mock_client.get_paginator = mock_paginators(
+        {
+            "describe_instances": [
+                {"Reservations": [{"Instances": [{"InstanceId": page_1_inst_id}]}]},
+                {"Reservations": [{"Instances": [{"InstanceId": page_2_inst_id}]}]},
+            ]
+        }
+    )
+
+    fail_az(
+        az="ap-southeast-1a",
+        dry_run=False,
+        failure_type="instance",
+        state_path=state_path,
+    )
+
+    mock_client.stop_instances.assert_called_once_with(
+        InstanceIds=[page_1_inst_id, page_2_inst_id], Force=True
+    )
+
+    os.remove(state_path)
+
+
+def test_instance_state_checks_all_reservations():
+    mock_client = MagicMock()
+    stopped = {"State": {"Name": "stopped"}}
+    running = {"State": {"Name": "running"}}
+
+    mock_client.get_paginator = mock_paginators(
+        {
+            "describe_instances": [
+                {"Reservations": [{"Instances": [stopped]}]},
+                {"Reservations": [{"Instances": [running]}]},
+            ]
+        }
+    )
+    assert not instance_state(mock_client, "stopped", ["i-1", "i-2"])
+
+    mock_client.get_paginator = mock_paginators(
+        {
+            "describe_instances": [
+                {"Reservations": [{"Instances": [stopped]}, {"Instances": [stopped]}]},
+            ]
+        }
+    )
+    assert instance_state(mock_client, "stopped", ["i-1", "i-2"])
+
+    mock_client.get_paginator = mock_paginators({"describe_instances": []})
+    assert not instance_state(mock_client, "stopped", ["i-1"])

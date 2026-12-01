@@ -2,7 +2,6 @@
 """aws-az-failure-chaostoolkit extension builder and installer"""
 
 import io
-import sys
 
 import setuptools
 
@@ -20,9 +19,14 @@ classifiers = [
     "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.7",
     "Programming Language :: Python :: 3.8",
     "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Programming Language :: Python :: Implementation",
     "Programming Language :: Python :: Implementation :: CPython",
 ]
@@ -33,20 +37,13 @@ packages = setuptools.find_packages(include=["azchaosaws", "azchaosaws.*"])
 url = "https://github.com/awslabs/aws-az-failure-chaostoolkit"
 download_url = "https://pypi.python.org/pypi/aws-az-failure-chaostoolkit"
 
-needs_pytest = set(["pytest", "test"]).intersection(sys.argv)
-pytest_runner = ["pytest_runner"] if needs_pytest else []
-
-test_require = []
-with io.open("requirements-dev.txt") as f:
-    test_require = [l.strip() for l in f if not l.startswith("#")]
-
 install_require = []
 with io.open("requirements.txt") as f:
     install_require = [l.strip() for l in f if not l.startswith("#")]
 
 setup_params = dict(
     name=name,
-    version="0.1.10",
+    version="0.2.0",
     description=desc,
     long_description=long_desc,
     long_description_content_type="text/markdown",
@@ -59,9 +56,7 @@ setup_params = dict(
     packages=packages,
     include_package_data=True,
     install_requires=install_require,
-    tests_require=test_require,
-    setup_requires=pytest_runner,
-    python_requires=">=3.7",
+    python_requires=">=3.8",
 )
 
 

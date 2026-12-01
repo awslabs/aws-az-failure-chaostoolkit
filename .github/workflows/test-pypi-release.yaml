@@ -2,25 +2,46 @@ name: Test PyPi Release
 
 on: workflow_dispatch
 
-jobs:
-  upload:
-    runs-on: ubuntu-latest
+permissions:
+  contents: read
 
+jobs:
+  build:
+    runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v2
-    - name: Set up Python 3.7
-      uses: actions/setup-python@v2
+    - uses: actions/checkout@v7
+    - name: Set up Python 3.13
+      uses: actions/setup-python@v7
       with:
-        python-version: 3.7
+        python-version: "3.13"
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install setuptools wheel twine
-    - name: Build, check and publish
-      env:
-        TWINE_USERNAME: ${{ secrets.PYPI_TEST_USERNAME }}
-        TWINE_PASSWORD: ${{ secrets.PYPI_TEST_PASSWORD }}
+        pip install build twine
+    - name: Build and check
       run: |
-        python setup.py release
+        python -m build
         twine check dist/*
-        twine upload dist/* -r testpypi --verbose
+    - uses: actions/upload-artifact@v7
+      with:
+        name: dist
+        path: dist/
+
+  upload:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/aws-az-failure-chaostoolkit
+    permissions:
+      # Required for PyPI Trusted Publishing (OIDC), no API token secrets needed
+      id-token: write
+    steps:
+    - uses: actions/download-artifact@v8
+      with:
+        name: dist
+        path: dist/
+    - name: Publish
+      uses: pypa/gh-action-pypi-publish@release/v1
+      with:
+        repository-url: https://test.pypi.org/legacy/

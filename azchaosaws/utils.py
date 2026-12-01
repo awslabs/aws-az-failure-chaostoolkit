@@ -4,7 +4,8 @@ import functools
 def args_fmt(fn):
     @functools.wraps(fn)
     def wrapper(**kwargs):
-        if isinstance(kwargs["dry_run"], str):
+        # dry_run may be omitted: let the action's own validation report it
+        if isinstance(kwargs.get("dry_run"), str):
             kwargs["dry_run"] = (
                 kwargs["dry_run"].lower() == "true"
                 if (

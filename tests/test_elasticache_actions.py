@@ -1,5 +1,8 @@
 from unittest.mock import MagicMock, patch
 
+import pytest
+from chaoslib.exceptions import FailedActivity
+
 from azchaosaws.elasticache.actions import fail_az
 
 
@@ -156,3 +159,42 @@ def get_mock_paginate_non_cluster_mode(operation_name):
             )
         ),
     }.get(operation_name, MagicMock())
+
+
+def _primary_nodes(count):
+    return [
+        {
+            "CacheClusterId": "rg-{}-0001-001".format(i),
+            "ReplicationGroupId": "rg-{}".format(i),
+            "NodeGroupId": "0001",
+            "ClusterEnabled": False,
+        }
+        for i in range(count)
+    ]
+
+
+@patch("azchaosaws.elasticache.actions.client", autospec=True)
+@patch(
+    "azchaosaws.elasticache.actions.filter_primary_nodes_by_cluster_id_and_az_and_tags",
+    return_value=[],
+)
+@patch("azchaosaws.elasticache.actions.get_elasticache_primary_nodes_by_az_and_tags")
+def test_fail_az_allows_up_to_15_shards(get_nodes, filter_nodes, client):
+    get_nodes.return_value = _primary_nodes(15)
+
+    result = fail_az(az="ap-southeast-1a", dry_run=True)
+
+    assert len(result["Shards"]["Success"]) == 15
+
+
+@patch("azchaosaws.elasticache.actions.client", autospec=True)
+@patch(
+    "azchaosaws.elasticache.actions.filter_primary_nodes_by_cluster_id_and_az_and_tags",
+    return_value=[],
+)
+@patch("azchaosaws.elasticache.actions.get_elasticache_primary_nodes_by_az_and_tags")
+def test_fail_az_rejects_more_than_15_shards(get_nodes, filter_nodes, client):
+    get_nodes.return_value = _primary_nodes(16)
+
+    with pytest.raises(FailedActivity):
+        fail_az(az="ap-southeast-1a", dry_run=True)

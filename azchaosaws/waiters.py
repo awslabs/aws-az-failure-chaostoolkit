@@ -4,12 +4,15 @@ from botocore.waiter import WaiterModel, create_waiter_with_client
 
 def cluster_available_waiter(
     client: boto3.client,
-    count: int,
     cache_node_id: str = "0001",
     delay: int = 20,
     max_attempts: int = 50,
 ):
-    """This waiter targets messages from describe_events"""
+    """Waits until describe_events reports that the cache node finished recovering.
+
+    Call wait() with StartTime set to just before the failover, so that recovery events
+    from earlier failovers are not counted.
+    """
 
     waiter_name = "ClusterAvailable"
     waiter_config = {
@@ -22,8 +25,8 @@ def cluster_available_waiter(
                 "acceptors": [
                     {
                         "matcher": "path",
-                        "expected": count,
-                        "argument": "length(Events[].Message|[?contains(@, 'Finished recovery for cache nodes {}')])".format(
+                        "expected": True,
+                        "argument": "length(Events[?contains(Message, 'Finished recovery for cache nodes {}')]) > `0`".format(
                             cache_node_id
                         ),
                         "state": "success",

@@ -78,3 +78,39 @@ def get_mock_paginate(operation_name):
             )
         ),
     }.get(operation_name, MagicMock())
+
+
+@patch("azchaosaws.rds.actions.client", autospec=True)
+def test_fail_az_rds_skips_cluster_without_writer(client):
+    mock_client = MagicMock()
+    client.return_value = mock_client
+
+    def get_paginator(operation_name):
+        pages = {
+            "describe_db_instances": [{"DBInstances": []}],
+            "describe_db_clusters": [
+                {
+                    "DBClusters": [
+                        {
+                            "DBClusterIdentifier": "global-secondary",
+                            "MultiAZ": True,
+                            "DBClusterMembers": [
+                                {
+                                    "DBInstanceIdentifier": "reader-1",
+                                    "IsClusterWriter": False,
+                                }
+                            ],
+                            "TagList": [{"Key": "AZ_FAILURE", "Value": "True"}],
+                        }
+                    ]
+                }
+            ],
+        }[operation_name]
+        return MagicMock(paginate=MagicMock(return_value=pages))
+
+    mock_client.get_paginator = get_paginator
+
+    result = fail_az(az="ap-southeast-1a", dry_run=False)
+
+    mock_client.failover_db_cluster.assert_not_called()
+    assert result["DBInstances"]["Success"]["DBClusterIdentifiers"] == []
