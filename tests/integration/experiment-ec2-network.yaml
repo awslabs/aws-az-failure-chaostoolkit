@@ -1,0 +1,61 @@
+# Chaos Toolkit experiment used by the integration test to verify the extension
+# end to end through the `chaos` CLI (experiment loading, activity invocation,
+# YAML string -> bool argument coercion, rollbacks).
+#
+# Values are injected from the environment by the test harness; to run it by hand,
+# export AWS_PROFILE, AWS_REGION, AZCT_IT_AZ, AZCT_IT_VPC_ID and AZCT_IT_STATE_PATH.
+version: 1.0.0
+title: Simulate AZ failure for EC2 subnets (network blackhole)
+description: >-
+  Replaces the NACL associations of tagged subnets in the target AZ with a
+  deny-all blackhole NACL, then rolls them back.
+tags:
+  - integration-test
+
+configuration:
+  aws_region:
+    type: env
+    key: AWS_REGION
+  aws_profile_name:
+    type: env
+    key: AWS_PROFILE
+  it_az:
+    type: env
+    key: AZCT_IT_AZ
+  it_vpc_id:
+    type: env
+    key: AZCT_IT_VPC_ID
+  it_state_path:
+    type: env
+    key: AZCT_IT_STATE_PATH
+
+method:
+  - type: action
+    name: simulate-az-failure-for-ec2-network
+    provider:
+      type: python
+      module: azchaosaws.ec2.actions
+      func: fail_az
+      arguments:
+        az: "${it_az}"
+        # String on purpose: exercises the extension's YAML string -> bool coercion
+        dry_run: "false"
+        failure_type: network
+        filters:
+          - Name: tag:azchaosaws-integration-test
+            Values:
+              - "true"
+          - Name: vpc-id
+            Values:
+              - "${it_vpc_id}"
+        state_path: "${it_state_path}"
+
+rollbacks:
+  - type: action
+    name: recover-az-for-ec2
+    provider:
+      type: python
+      module: azchaosaws.ec2.actions
+      func: recover_az
+      arguments:
+        state_path: "${it_state_path}"

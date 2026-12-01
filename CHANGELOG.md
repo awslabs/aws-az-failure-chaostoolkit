@@ -6,7 +6,8 @@
 - Opt-in EC2 integration test (`make integration-test`): deploys a dedicated zero-cost VPC via a
   TypeScript CDK app (`integration/ec2/cdk`), runs the network `fail_az`/`recover_az` cycle against
   real AWS, and destroys the environment afterwards. Requires explicit `AWS_PROFILE` and `AWS_REGION`
-  plus `AZCT_INTEGRATION=1`; the default test suite is unaffected
+  plus `AZCT_INTEGRATION=1`; the default test suite is unaffected. A second integration test drives the
+  `chaos` CLI with a YAML experiment to verify the Chaos Toolkit layer end to end
 
 ## [0.2.0][] - 2026-12-01
 [0.2.0]: https://github.com/awslabs/aws-az-failure-chaostoolkit/tree/v0.2.0

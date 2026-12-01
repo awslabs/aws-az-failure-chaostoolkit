@@ -118,3 +118,4 @@ journal.json
 integration/**/node_modules/
 integration/**/cdk.out/
 integration/**/cdk.outputs.json
+integration/**/cdk.context.json

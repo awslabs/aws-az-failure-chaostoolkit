@@ -12,6 +12,9 @@ import * as ec2 from "aws-cdk-lib/aws-ec2";
 const app = new cdk.App();
 
 const stack = new cdk.Stack(app, "AzChaosToolkitItEc2", {
+  // No cdk-bootstrap requirement: deploy with the CLI profile's own credentials.
+  // Fine here because the stack is asset-free (no lambdas/custom resources).
+  synthesizer: new cdk.CliCredentialsStackSynthesizer(),
   description:
     "Throwaway environment for aws-az-failure-chaostoolkit EC2 integration tests. Safe to delete.",
   env: {

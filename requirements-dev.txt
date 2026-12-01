@@ -5,3 +5,4 @@ black
 wheel
 isort
 ruff
+chaostoolkit
