@@ -26,6 +26,13 @@ lint:
 test:
 	pytest
 
+.PHONY: integration-test
+# Mutates real (dedicated, zero-cost) AWS resources. Requires Node.js and explicit
+# AWS_PROFILE + AWS_REGION. Example:
+#   AWS_PROFILE=sandbox AWS_REGION=ap-southeast-1 make integration-test
+integration-test:
+	AZCT_INTEGRATION=1 pytest -m integration --no-cov tests/integration
+
 .PHONY: build
 build: install-dev
 	python setup.py bdist_wheel
