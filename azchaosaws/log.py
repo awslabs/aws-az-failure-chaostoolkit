@@ -5,10 +5,7 @@ __all__ = ["logger"]
 
 
 def _version_tuple(package: str):
-    try:
-        from importlib.metadata import version
-    except ImportError:  # Python < 3.8
-        from importlib_metadata import version
+    from importlib.metadata import version
 
     return tuple(int(n) for n in re.findall(r"\d+", version(package))[:2])
 

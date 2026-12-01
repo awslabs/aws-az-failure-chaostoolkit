@@ -4,6 +4,7 @@ from time import sleep
 from typing import Any, Dict, List
 
 import boto3
+from botocore.exceptions import WaiterError
 from chaoslib.exceptions import FailedActivity
 from chaoslib.types import Configuration
 
@@ -244,11 +245,20 @@ def fail_az(
                     )
                 )
                 sleep(15)
-            except Exception as e:
-                # The failover itself was issued; only the wait did not complete
+            except WaiterError as e:
+                # The failover itself was issued; only the wait timed out
                 logger.error(
                     "[ECache] Waiting for node replacement of ({}) did not complete (max {} seconds): {}".format(
                         node["CacheClusterId"], delay * max_attempts, str(e)
+                    )
+                )
+            except Exception as e:
+                # The failover itself was issued; the wait failed for another reason (e.g. missing
+                # elasticache:DescribeEvents permission). A subsequent failover in the same
+                # replication group may fail while this replacement is still in progress.
+                logger.error(
+                    "[ECache] Error while waiting for node replacement of ({}): {}".format(
+                        node["CacheClusterId"], str(e)
                     )
                 )
 

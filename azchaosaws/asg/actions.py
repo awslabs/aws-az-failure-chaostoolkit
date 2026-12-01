@@ -438,9 +438,16 @@ def remove_az_subnets(
         except Exception:
             # Undo the suspension so the ASG is not left half-modified without a state record
             if az_rebalance_active:
-                asg_client.resume_processes(
-                    AutoScalingGroupName=asg, ScalingProcesses=["AZRebalance"]
-                )
+                try:
+                    asg_client.resume_processes(
+                        AutoScalingGroupName=asg, ScalingProcesses=["AZRebalance"]
+                    )
+                except Exception as resume_error:
+                    # Keep the original error; the operator must resume AZRebalance manually
+                    logger.error(
+                        "[ASG] ({}) Failed to resume AZRebalance after the subnet update error, "
+                        "resume it manually: {}".format(asg, resume_error)
+                    )
             raise
 
     # Return list of subnets, ASG and AZRebalance process state

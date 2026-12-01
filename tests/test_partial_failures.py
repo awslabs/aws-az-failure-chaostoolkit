@@ -576,3 +576,102 @@ def test_missing_dry_run_reports_friendly_error():
 
     with pytest.raises(FailedActivity, match="dry_run"):
         fail_az(az="a")
+
+
+# --- Review follow-ups ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("module", ["ec2", "eks"])
+def test_invalid_failure_type_fails_fast_without_state_file(module):
+    import importlib
+
+    actions = importlib.import_module("azchaosaws.{}.actions".format(module))
+    path = "test_invalid_failure_type.{}.json".format(module)
+
+    with patch.object(actions, "client", autospec=True):
+        with pytest.raises(FailedActivity, match="failure_type"):
+            actions.fail_az(
+                az="a", dry_run=False, failure_type="instances", state_path=path
+            )
+
+    assert not os.path.exists(path)
+
+
+def test_stop_instances_can_skip_instead_of_raise_when_az_empty():
+    from azchaosaws.ec2.actions import stop_instances
+
+    m = MagicMock()
+    m.get_paginator = paginators({"describe_instances": [{"Reservations": []}]})
+
+    with pytest.raises(FailedActivity):
+        stop_instances(m, az="a", dry_run=False)
+
+    assert stop_instances(m, az="a", dry_run=False, raise_on_empty=False) == {}
+
+
+def test_network_failure_deletes_unused_blackhole_acl_on_error():
+    from azchaosaws.ec2.actions import network_failure
+
+    m = MagicMock()
+    m.describe_network_acls.return_value = {
+        "NetworkAcls": [
+            {
+                "NetworkAclId": "acl-orig",
+                "VpcId": "v-1",
+                "Tags": [],
+                "Associations": [
+                    {
+                        "NetworkAclAssociationId": "as-1",
+                        "NetworkAclId": "acl-orig",
+                        "SubnetId": "s-1",
+                    }
+                ],
+            }
+        ]
+    }
+    m.create_network_acl.return_value = {"NetworkAcl": {"NetworkAclId": "acl-bh"}}
+    # ACL created, but the very first association replacement fails
+    m.replace_network_acl_association.side_effect = client_error()
+    results = []
+
+    with pytest.raises(ClientError):
+        network_failure(
+            m, vpc_ids=["v-1"], subnet_ids=["s-1"], dry_run=False, results=results
+        )
+
+    assert results == [], "no subnet was changed, so no state should be recorded"
+    m.delete_network_acl.assert_called_once_with(NetworkAclId="acl-bh")
+
+
+@patch("azchaosaws.mq.actions.client", autospec=True)
+def test_mq_matches_uppercase_engine_type_from_real_api(client):
+    from azchaosaws.mq.actions import fail_az
+
+    m = MagicMock()
+    client.return_value = m
+    pages = {
+        "list_brokers": [
+            {
+                "BrokerSummaries": [
+                    {
+                        "BrokerArn": "arn:b-1",
+                        "BrokerId": "b-1",
+                        # Real API value per the EngineType enum (not "ActiveMQ")
+                        "EngineType": "ACTIVEMQ",
+                        "DeploymentMode": "ACTIVE_STANDBY_MULTI_AZ",
+                    }
+                ]
+            }
+        ],
+        "describe_subnets": [{"Subnets": [{"SubnetId": "s-a"}]}],
+    }
+    m.get_paginator = lambda op: MagicMock(paginate=MagicMock(return_value=pages[op]))
+    m.describe_broker.return_value = {
+        "Tags": {"AZ_FAILURE": "True"},
+        "SubnetIds": ["s-a"],
+    }
+
+    result = fail_az(az="a", dry_run=False)
+
+    m.reboot_broker.assert_called_once_with(BrokerId="b-1")
+    assert result["Brokers"]["Success"]["BrokerIds"] == ["b-1"]

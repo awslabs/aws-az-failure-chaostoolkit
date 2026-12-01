@@ -109,6 +109,13 @@ def fail_az(
             "set of filters with an AZ defined"
         )
 
+    if failure_type not in ("network", "instance"):
+        raise FailedActivity(
+            "failure_type must be 'network' or 'instance', got '{}'".format(
+                failure_type
+            )
+        )
+
     # Validate state_path
     state_path = validate_fail_az_path(
         fail_if_exists=True, path=state_path, service=__package__.split(".", 1)[1]
@@ -336,6 +343,7 @@ def stop_instances(
     filters: List[Dict[str, Any]] = None,
     force: bool = False,
     responses: List[Dict[str, Any]] = None,
+    raise_on_empty: bool = True,
 ) -> List[Dict[str, Any]]:
     """Stops instances. When not a dry run, each API response is appended to `responses`
     as soon as it is received, so callers can see what was changed even if a later call fails.
@@ -361,7 +369,9 @@ def stop_instances(
 
         if not instance_lifecycles:
             logger.warning("[EC2] No instances in availability zone: {}".format(az))
-            raise FailedActivity("No instances in availability zone: {}".format(az))
+            if raise_on_empty:
+                raise FailedActivity("No instances in availability zone: {}".format(az))
+            return {}
     else:
         instance_lifecycles = get_instance_lifecycle_by_ids(client, instance_ids)
 
@@ -745,104 +755,128 @@ def network_failure(
         logger.info("[EC2] Initiating network failure for VPC ({})...".format(vpc_id))
         blackhole_acl_id = str()
 
-        logger.info("[EC2] Getting NACL associations of target subnets for the VPC...")
-        network_acls_response = describe_network_acls(
-            client,
-            filters=[
-                {"Name": "association.subnet-id", "Values": subnet_ids},
-                {"Name": "vpc-id", "Values": [vpc_id]},
-            ],
-            network_acl_ids=[],
-        )
+        vpc_results_start = len(results)
+        try:
+            logger.info(
+                "[EC2] Getting NACL associations of target subnets for the VPC..."
+            )
+            network_acls_response = describe_network_acls(
+                client,
+                filters=[
+                    {"Name": "association.subnet-id", "Values": subnet_ids},
+                    {"Name": "vpc-id", "Values": [vpc_id]},
+                ],
+                network_acl_ids=[],
+            )
 
-        # For every NACL association, replace association with blackhole NACL and persist new association id along with other fields to file
-        for network_acl in network_acls_response["NetworkAcls"]:
-            # Check if nacl is already between a blackhole ACL
-            if not any(
-                t.get("Key", None) == "Name"
-                and t.get("Value", None) == "blackhole_nacl"
-                for t in network_acl["Tags"]
-            ):
-                for association in network_acl["Associations"]:
-                    state_block = {}
-                    new_association_id = str()
+            # For every NACL association, replace association with blackhole NACL and persist new association id along with other fields to file
+            for network_acl in network_acls_response["NetworkAcls"]:
+                # Check if nacl is already between a blackhole ACL
+                if not any(
+                    t.get("Key", None) == "Name"
+                    and t.get("Value", None) == "blackhole_nacl"
+                    for t in network_acl["Tags"]
+                ):
+                    for association in network_acl["Associations"]:
+                        state_block = {}
+                        new_association_id = str()
 
-                    if (
-                        association["SubnetId"] in subnet_ids
-                        and network_acl["VpcId"] == vpc_id
-                    ):
-                        if not dry_run:
-                            if not blackhole_acl_id:
-                                acl_response = create_network_acl(
-                                    client, vpc_id, "blackhole_nacl"
-                                )
-                                logger.debug(
-                                    "[EC2] Created blackhole network ACL ({}) for VPC ({})".format(
-                                        str(acl_response), vpc_id
+                        if (
+                            association["SubnetId"] in subnet_ids
+                            and network_acl["VpcId"] == vpc_id
+                        ):
+                            if not dry_run:
+                                if not blackhole_acl_id:
+                                    acl_response = create_network_acl(
+                                        client, vpc_id, "blackhole_nacl"
+                                    )
+                                    logger.debug(
+                                        "[EC2] Created blackhole network ACL ({}) for VPC ({})".format(
+                                            str(acl_response), vpc_id
+                                        )
+                                    )
+                                    blackhole_acl_id = acl_response["NetworkAcl"][
+                                        "NetworkAclId"
+                                    ]
+
+                                    logger.info(
+                                        "[EC2] Creating blackhole ACL entries..."
+                                    )
+                                    create_network_acl_entry(
+                                        client,
+                                        blackhole_acl_id,
+                                        rule_num=1,
+                                        protocol="-1",
+                                        cidr_block="0.0.0.0/0",
+                                        egress=False,
+                                        from_port=0,
+                                        to_port=65535,
+                                        rule_action="DENY",
+                                    )
+                                    create_network_acl_entry(
+                                        client,
+                                        blackhole_acl_id,
+                                        rule_num=1,
+                                        protocol="-1",
+                                        cidr_block="0.0.0.0/0",
+                                        egress=True,
+                                        from_port=0,
+                                        to_port=65535,
+                                        rule_action="DENY",
+                                    )
+
+                                new_association_id = replace_network_acl_association(
+                                    client,
+                                    blackhole_acl_id,
+                                    association["NetworkAclAssociationId"],
+                                )["NewAssociationId"]
+
+                                logger.info(
+                                    "[EC2] Replaced original ACL ({}) with blackhole ACL ({}) for subnet ({})".format(
+                                        association["NetworkAclId"],
+                                        blackhole_acl_id,
+                                        association["SubnetId"],
                                     )
                                 )
-                                blackhole_acl_id = acl_response["NetworkAcl"][
-                                    "NetworkAclId"
-                                ]
 
-                                logger.info("[EC2] Creating blackhole ACL entries...")
-                                create_network_acl_entry(
-                                    client,
-                                    blackhole_acl_id,
-                                    rule_num=1,
-                                    protocol="-1",
-                                    cidr_block="0.0.0.0/0",
-                                    egress=False,
-                                    from_port=0,
-                                    to_port=65535,
-                                    rule_action="DENY",
-                                )
-                                create_network_acl_entry(
-                                    client,
-                                    blackhole_acl_id,
-                                    rule_num=1,
-                                    protocol="-1",
-                                    cidr_block="0.0.0.0/0",
-                                    egress=True,
-                                    from_port=0,
-                                    to_port=65535,
-                                    rule_action="DENY",
-                                )
+                            state_block["SubnetId"] = association["SubnetId"]
+                            state_block["VpcId"] = network_acl["VpcId"]
+                            state_block["Before"] = {
+                                "NetworkAclAssociationId": association[
+                                    "NetworkAclAssociationId"
+                                ],
+                                "NetworkAclId": association["NetworkAclId"],
+                            }
+                            state_block["After"] = {
+                                "NetworkAclAssociationId": new_association_id,
+                                "NetworkAclId": blackhole_acl_id,
+                            }
 
-                            new_association_id = replace_network_acl_association(
-                                client,
-                                blackhole_acl_id,
-                                association["NetworkAclAssociationId"],
-                            )["NewAssociationId"]
-
-                            logger.info(
-                                "[EC2] Replaced original ACL ({}) with blackhole ACL ({}) for subnet ({})".format(
-                                    association["NetworkAclId"],
-                                    blackhole_acl_id,
-                                    association["SubnetId"],
-                                )
-                            )
-
-                        state_block["SubnetId"] = association["SubnetId"]
-                        state_block["VpcId"] = network_acl["VpcId"]
-                        state_block["Before"] = {
-                            "NetworkAclAssociationId": association[
-                                "NetworkAclAssociationId"
-                            ],
-                            "NetworkAclId": association["NetworkAclId"],
-                        }
-                        state_block["After"] = {
-                            "NetworkAclAssociationId": new_association_id,
-                            "NetworkAclId": blackhole_acl_id,
-                        }
-
-                        results.append(state_block)
-            else:
-                logger.info(
-                    "[EC2] Skipping existing blackhole NACL ({})".format(
-                        network_acl["NetworkAclId"]
+                            results.append(state_block)
+                else:
+                    logger.info(
+                        "[EC2] Skipping existing blackhole NACL ({})".format(
+                            network_acl["NetworkAclId"]
+                        )
                     )
-                )
+        except Exception:
+            # If the blackhole ACL was created but no subnet was moved onto it, it has no
+            # association and would otherwise leak without any record in the state file
+            if blackhole_acl_id and len(results) == vpc_results_start:
+                try:
+                    delete_network_acl(client, blackhole_acl_id)
+                    logger.warning(
+                        "[EC2] Deleted unused blackhole ACL ({}) after error".format(
+                            blackhole_acl_id
+                        )
+                    )
+                except Exception as cleanup_error:
+                    logger.error(
+                        "[EC2] Failed to delete unused blackhole ACL ({}), delete it manually: {}".format(
+                            blackhole_acl_id, cleanup_error
+                        )
+                    )
+            raise
 
     return results
 
@@ -864,6 +898,7 @@ def instance_failure(
     filters: List[Dict[str, Any]] = None,
     force: bool = False,
     results: List[Dict[str, Any]] = None,
+    raise_on_empty: bool = True,
 ) -> List[Dict[str, Any]]:
     """This function simulates instance failure by stopping normal/spot instances.
     Instance state blocks are appended to `results` (if given). If a stop/terminate call fails part way,
@@ -896,6 +931,7 @@ def instance_failure(
             filters=filters,
             force=force,
             responses=responses,
+            raise_on_empty=raise_on_empty,
         )
     finally:
         # Record every instance that was actually stopped/terminated, even on failure

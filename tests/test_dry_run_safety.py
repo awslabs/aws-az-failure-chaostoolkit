@@ -202,7 +202,7 @@ def run_mq(m):
                             "BrokerArn": "arn:b-1",
                             "BrokerId": "b-1",
                             "DeploymentMode": "ACTIVE_STANDBY_MULTI_AZ",
-                            "EngineType": "ActiveMQ",
+                            "EngineType": "ACTIVEMQ",
                         }
                     ]
                 }

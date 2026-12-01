@@ -36,7 +36,7 @@ def get_mock_paginate(operation_name):
                                 "BrokerName": "MyBroker",
                                 "BrokerState": "RUNNING",
                                 "DeploymentMode": "ACTIVE_STANDBY_MULTI_AZ",
-                                "EngineType": "ActiveMQ",
+                                "EngineType": "ActiveMQ",  # mixed case on purpose: matching must be case-insensitive,
                             },
                         ]
                     }
@@ -66,7 +66,7 @@ def test_fail_az_brokers_across_pages(client):
                     ),
                     "BrokerId": broker_id,
                     "DeploymentMode": "ACTIVE_STANDBY_MULTI_AZ",
-                    "EngineType": "ActiveMQ",
+                    "EngineType": "ACTIVEMQ",
                 }
             ]
         }
@@ -101,7 +101,7 @@ def test_fail_az_skips_untagged_and_other_az_brokers(client):
             "BrokerArn": "arn:{}".format(b),
             "BrokerId": b,
             "DeploymentMode": "ACTIVE_STANDBY_MULTI_AZ",
-            "EngineType": "ActiveMQ",
+            "EngineType": "ACTIVEMQ",
         }
         for b in ("b-target", "b-untagged", "b-other-az")
     ]

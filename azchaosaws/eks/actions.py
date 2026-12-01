@@ -139,6 +139,13 @@ def fail_az(
             "To simulate AZ failure, you must specify an Availability Zone"
         )
 
+    if failure_type not in ("network", "instance"):
+        raise FailedActivity(
+            "failure_type must be 'network' or 'instance', got '{}'".format(
+                failure_type
+            )
+        )
+
     # Validate state_path
     state_path = validate_fail_az_path(
         fail_if_exists=True, path=state_path, service=__package__.split(".", 1)[1]
@@ -283,6 +290,14 @@ def fail_az(
                             [instance["InstanceId"] for instance in asg["Instances"]]
                         )
 
+                    if not instance_ids:
+                        logger.warning(
+                            "[EKS] ({}) No instances attached to its ASG(s), skipping instance failure...".format(
+                                ng["NodeGroupName"]
+                            )
+                        )
+                        continue
+
                     # Filter by instance state by adding instance-state-name in filter, for only pending | running instances (except stopping, stopped, terminated and
                     # shutting-down)
                     instance_state_names = ["pending", "running"]
@@ -307,6 +322,8 @@ def fail_az(
                         filters=filters,
                         force=True,
                         results=instances_state,
+                        # A nodegroup with nothing to stop must not abort the other clusters
+                        raise_on_empty=False,
                     )
 
     write_state(fail_az_state, state_path)

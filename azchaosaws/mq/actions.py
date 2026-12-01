@@ -81,7 +81,8 @@ def fail_az(
 
     filtered_brokers = list(
         filter(
-            lambda x: x["EngineType"] == "ActiveMQ"
+            # The API returns "ACTIVEMQ" (see the EngineType enum); compare case-insensitively
+            lambda x: x["EngineType"].upper() == "ACTIVEMQ"
             and x["DeploymentMode"] == "ACTIVE_STANDBY_MULTI_AZ",
             tagged_brokers,
         )

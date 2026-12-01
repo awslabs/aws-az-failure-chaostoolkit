@@ -74,9 +74,17 @@ def persist_state_on_error(
         yield
     except Exception:
         if has_changes():
-            write_state(state, path)
-            logger.error(
-                "[{}] fail_az failed part way through. Partial state of the changes made so far written to ({}), "
-                "run recover_az to roll them back.".format(service.upper(), path)
-            )
+            try:
+                write_state(state, path)
+                logger.error(
+                    "[{}] fail_az failed part way through. Partial state of the changes made so far written to ({}), "
+                    "run recover_az to roll them back.".format(service.upper(), path)
+                )
+            except Exception as persist_error:
+                # Never mask the original failure with a persistence error
+                logger.error(
+                    "[{}] fail_az failed part way through AND the partial state could not be written to ({}): {}".format(
+                        service.upper(), path, persist_error
+                    )
+                )
         raise

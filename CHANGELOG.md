@@ -10,6 +10,13 @@
 
 ### Fixed
 - `mq.actions.fail_az` only considered brokers on the last page of `list_brokers` results
+- `mq.actions.fail_az` compared `EngineType` against `"ActiveMQ"`, but the API returns `"ACTIVEMQ"`,
+  so no broker ever matched; the comparison is now case-insensitive
+- `ec2`/`eks` `fail_az` reject an unknown `failure_type` up front instead of silently doing nothing
+  and leaving behind an empty state file that blocks the next run
+- `eks.fail_az` no longer aborts the remaining clusters when a nodegroup has no running instances
+  in the target AZ; `network_failure` deletes a blackhole ACL it created if no subnet was moved onto it;
+  compensating/cleanup errors are logged without masking the original error
 - `ec2.actions` (and `eks.actions` instance failure) did not paginate `describe_instances`,
   missing instances in large accounts; `instance_state` only checked the first reservation
 - `rds.actions.fail_az` crashed on DB clusters without a writer (e.g. Aurora Global Database secondary clusters)
