@@ -19,9 +19,14 @@ classifiers = [
     "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.7",
     "Programming Language :: Python :: 3.8",
     "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Programming Language :: Python :: Implementation",
     "Programming Language :: Python :: Implementation :: CPython",
 ]
@@ -38,7 +43,7 @@ with io.open("requirements.txt") as f:
 
 setup_params = dict(
     name=name,
-    version="0.1.10",
+    version="0.2.0",
     description=desc,
     long_description=long_desc,
     long_description_content_type="text/markdown",
@@ -51,7 +56,7 @@ setup_params = dict(
     packages=packages,
     include_package_data=True,
     install_requires=install_require,
-    python_requires=">=3.7",
+    python_requires=">=3.8",
 )
 
 

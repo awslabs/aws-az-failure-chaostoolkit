@@ -13,7 +13,7 @@ from chaoslib.types import Configuration, DiscoveredActivities, Discovery
 from azchaosaws.log import logger
 
 __all__ = ["discover", "__version__", "client"]
-__version__ = "0.1.10"
+__version__ = "0.2.0"
 
 
 def discover(discover_system: bool = True) -> Discovery:

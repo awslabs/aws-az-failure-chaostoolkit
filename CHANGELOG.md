@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.0][] - 2026-12-01
+[0.2.0]: https://github.com/awslabs/aws-az-failure-chaostoolkit/tree/v0.2.0
+
+### Removed
+- Support for Python 3.7 (end of life June 2023); `python_requires` is now `>=3.8`
+
 ### Fixed
 - `mq.actions.fail_az` only considered brokers on the last page of `list_brokers` results
 - `ec2.actions` (and `eks.actions` instance failure) did not paginate `describe_instances`,
